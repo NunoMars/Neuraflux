@@ -2,3 +2,5 @@ Neuraflux
 Copyright 2026 Nuno Marcelino
 
 The project uses NumPy and optionally the NVIDIA driver and NVRTC as external runtime dependencies. The repository does not bundle them or model weights. GGUF/llama.cpp and Magnitude are referenced for interoperability and comparison, not included as source dependencies in this standalone export.
+
+The optional redis-py 8.2.1 client is licensed under MIT; the desktop packages preserve its upstream license. No Redis server is distributed.

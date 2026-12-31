@@ -97,15 +97,20 @@ def runtime(stage,numpy_python):
     if (base/"LICENSE.txt").exists():shutil.copy2(base/"LICENSE.txt",target/"installed-runtime-LICENSE.txt")
     packages=target/"lib/python3.15/site-packages"
     packages.mkdir(parents=True,exist_ok=True)
-    metadata=run(numpy_python,"-I","-c","import json,numpy; from pathlib import Path; print(json.dumps({'version':numpy.__version__,'site':str(Path(numpy.__file__).resolve().parent.parent)}))",capture_output=True,text=True)
+    metadata=run(numpy_python,"-I","-c","import json,numpy,redis; from pathlib import Path; print(json.dumps({'version':numpy.__version__,'site':str(Path(numpy.__file__).resolve().parent.parent),'redis_version':redis.__version__,'redis_site':str(Path(redis.__file__).resolve().parent.parent)}))",capture_output=True,text=True)
     numpy=json.loads(metadata.stdout)
     if numpy["version"]!="2.6.0":raise RuntimeError("The tested installer requires NumPy 2.6.0.")
     origin=Path(numpy["site"])
+    if numpy["redis_version"]!="8.2.1" or Path(numpy["redis_site"])!=origin:raise RuntimeError("The tested installer requires redis-py 8.2.1 in the same interpreter.")
     dirs=[origin/"numpy",origin/"numpy.libs",*origin.glob("numpy-2.6.0.dist-info")]
     if not dirs[0].is_dir() or not any(p.name.endswith(".dist-info") for p in dirs):raise RuntimeError("NumPy package or license metadata missing.")
     for src in dirs:
         if src.is_dir():copy_filtered(src,packages/src.name)
     if not any((packages/"numpy-2.6.0.dist-info").rglob("*LICENSE*")):raise RuntimeError("NumPy license not bundled.")
+    redis_dirs=[origin/"redis",origin/"redis-8.2.1.dist-info"]
+    if not all(p.is_dir() for p in redis_dirs):raise RuntimeError("Redis client or license metadata missing.")
+    for src in redis_dirs:copy_filtered(src,packages/src.name)
+    if not (packages/"redis-8.2.1.dist-info/licenses/LICENSE").is_file():raise RuntimeError("Redis license not bundled.")
     app_payload(stage,packages)
     return target
 

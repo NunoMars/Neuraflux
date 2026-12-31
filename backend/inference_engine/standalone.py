@@ -1,7 +1,8 @@
 """Local Neuraflux service/CLI, independent of the NeuraVium platform.
 
 Only operator-selected, SHA-256-pinned GGUF files and integer token IDs are
-admitted. No network downloads, database, external provider, or training.
+admitted. No model downloads, external inference provider, or training. Local
+exchange history and Redis cache are explicit opt-in service features.
 """
 import argparse
 from contextlib import ExitStack
@@ -500,13 +501,28 @@ class LocalServer(HTTPServer):
     allow_reuse_address = False
     request_queue_size = 1
 
-    def __init__(self, port, engine, token, *, gui=False, desktop_private=False):
+    def __init__(self, port, engine, token, *, gui=False, desktop_private=False, journal=None, redis_url=""):
         super().__init__(("127.0.0.1", port), Handler)
         self.engine = engine
         self.token = token.encode("ascii")
         self.gui = gui
         self.desktop_private=desktop_private
         self.private_nonces={}
+        from .exchange_journal import session_id
+        self.journal=journal;self.redis_url=redis_url;self.history_id=session_id();self.projection_lock=threading.Lock()
+
+    def enqueue_projection(self):
+        if not self.redis_url or not self.projection_lock.acquire(blocking=False):return
+        def relay():
+            from .exchange_journal import redis_client,flush
+            client=None
+            try:
+                client=redis_client(self.redis_url);flush(self.journal,client)
+            except Exception:pass  # SQLite retains pending events; next exchange retries.
+            finally:
+                if client is not None:client.close()
+                self.projection_lock.release()
+        threading.Thread(target=relay,daemon=True).start()
 
     def get_request(self):
         sock, address = super().get_request()
@@ -615,6 +631,22 @@ class Handler(BaseHTTPRequestHandler):
                 return
         if not self.authenticated():
             return
+        if self.path == "/v1/history":
+            if self.server.journal is None:self.reply(404,{"error":"local API history is disabled"});return
+            try:
+                client=None;source="sqlite"
+                try:
+                    if self.server.redis_url:
+                        from .exchange_journal import redis_client
+                        client=redis_client(self.server.redis_url);events,source=self.server.journal.recent_cached(client,kind="exchange")
+                    else:events=self.server.journal.recent(5,kind="exchange")
+                except Exception:events=self.server.journal.recent(5,kind="exchange")
+                finally:
+                    if client is not None:client.close()
+                while len(json.dumps(events,ensure_ascii=True).encode())>1024*1024:events.pop(0)
+                self.reply(200,{"events":events,"source":source})
+            except Exception:self.reply(503,{"error":"local history unavailable"})
+            return
         if self.path == "/v1/models":
             self.reply(503, {"status":"faulted"}) if self.server.engine.failed else self.reply(200,self.server.engine.models())
             return
@@ -668,6 +700,15 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             self.reply(503, {"error": "generation failed; restart required"})
         else:
+            if self.server.journal is not None:
+                # Store only authenticated successful requests, never transport headers.
+                try:
+                    self.server.journal.append(self.server.history_id,"exchange",{"route":self.path,"request":payload,"response":result},project=bool(self.server.redis_url))
+                    recorded=True
+                except Exception:recorded=False
+                result=dict(result,history_recorded=recorded)
+                if recorded and self.server.redis_url:
+                    self.server.enqueue_projection();result["redis_projection"]="queued"
             self.reply(200, result)
 
     def do_OPTIONS(self):
@@ -751,7 +792,10 @@ def main(argv=None):
             if args.cmd == "generate":
                 print(json.dumps(runtime.generate_text(payload) if args.text is not None else runtime.generate(payload), allow_nan=False))
             else:
-                with LocalServer(args.port, runtime, token, gui=args.gui, desktop_private=args.desktop_ready) as server:
+                from .exchange_journal import Journal
+                history_path="" if args.desktop_ready else os.environ.get("NEURAFLUX_API_HISTORY_DB", "")
+                journal=Journal(history_path) if history_path else None
+                with LocalServer(args.port, runtime, token, gui=args.gui, desktop_private=args.desktop_ready,journal=journal,redis_url=os.environ.get("NEURAFLUX_REDIS_URL", "")) as server:
                     actual_port=server.server_address[1]
                     if args.desktop_ready:
                         holder["server"]=server

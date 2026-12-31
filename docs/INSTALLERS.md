@@ -4,10 +4,10 @@
 
 Windows Setup is a small online installer. It distributes Neuraflux's own
 source, graphical launcher, uninstall tool and license notices, **not** Microsoft
-runtime DLLs. With your consent when starting Setup, it downloads about 50 MB:
+runtime DLLs. With your consent when starting Setup, it downloads about 51 MB:
 the full official CPython 3.15.3 x64 runtime ZIP (with Tk), directly from
-python.org, and the official NumPy 2.6.0 CPython x64 wheel directly from PyPI.
-Both archives are pinned by SHA-256 and exact byte length. Setup extracts them
+python.org, the official NumPy 2.6.0 CPython x64 wheel, and redis-py 8.2.1 directly from PyPI. Redis is an optional cache client, not a local server.
+All archives are pinned by SHA-256 and exact byte length. Setup extracts them
 into Neuraflux's own directory, verifies the real native desktop UI including
 its logo before completing, and never invokes the global Python installer.
 This means no separate Python install, registry-based Python registration,
@@ -37,7 +37,7 @@ local GGUF architectures; support is not universal.
 ## Linux (x86_64)
 
 The Linux artifacts target Ubuntu 24.04 x86_64. This is a package for an ordinary
-desktop environment, not a headless server. It bundles Python 3.15.3 and NumPy,
+desktop environment, not a headless server. It bundles Python 3.15.3, NumPy and redis-py,
 not the system graphics, Tcl/Tk native libraries or C runtime. CUDA is not
 qualified on Linux. No model is included.
 
@@ -75,7 +75,7 @@ python -m pip install --require-hashes --no-deps -r scripts/packaging/linux-requ
 xvfb-run -a python scripts/packaging/build_desktop_packages.py --output dist/desktop
 ```
 
-If NumPy is installed into another local Python 3.15.3 environment, pass
+If NumPy and redis-py are installed into another local Python 3.15.3 environment, pass
 `--numpy-python <path-to-python>`. The packaged Linux native dependencies are
 resolved to actually installed Ubuntu packages before creation of the Debian
 metadata. Verify package behavior in the supported image before putting it
@@ -95,6 +95,7 @@ when including script libraries. Native libraries supplied by Ubuntu remain
 managed by Ubuntu.
 
 PyPI upstream source: https://pypi.org/project/numpy/2.6.0/#files
+Redis client source: https://pypi.org/project/redis/8.2.1/#files (MIT license included).
 CPython upstream source: https://github.com/python/cpython/tree/v3.15.3
 OpenBLAS source: https://github.com/OpenMathLib/OpenBLAS/
 GCC runtime source and exception: https://gcc.gnu.org/git/ and

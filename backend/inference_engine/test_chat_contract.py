@@ -61,6 +61,40 @@ class ChatContractTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError,"HTTP 400"):local_api(port,TOKEN,"/v1/chat/completions",body|change)
         with self.assertRaisesRegex(RuntimeError,"HTTP 401"):local_api(port,"wrong","/v1/chat/completions",body)
         plain=local_api(port,TOKEN,"/v1/generate-text",{"text":"Hello","max_new_tokens":2});self.assertTrue(plain["tokens"])
+    def test_api_history_survives_engine_restart(self):
+        path=Path(self.tmp.name)/"api.sqlite3"
+        with patch.dict(os.environ,{"NEURAFLUX_API_HISTORY_DB":str(path),"NEURAFLUX_REDIS_URL":""}):
+            port=self.start(self.model,self.sha)
+            result=local_api(port,TOKEN,"/v1/generate-text",{"text":"history fixture","max_new_tokens":2})
+            self.assertTrue(result["history_recorded"])
+            with self.assertRaisesRegex(RuntimeError,"HTTP 401"):local_api(port,"wrong","/v1/history")
+            first=local_api(port,TOKEN,"/v1/history")
+            self.assertEqual(first["source"],"sqlite");self.assertEqual(first["events"][0]["payload"]["request"]["text"],"history fixture")
+            self.assertNotIn(TOKEN,str(first))
+            second=self.start(self.model,self.sha)
+            self.assertEqual(local_api(second,TOKEN,"/v1/history"),first)
+
+    @unittest.skipUnless(os.environ.get("NEURAFLUX_TEST_REDIS_URL"),"isolated Redis service not configured")
+    def test_api_redis_cache_and_sqlite_fallback(self):
+        from .exchange_journal import Journal,redis_client
+        url=os.environ["NEURAFLUX_TEST_REDIS_URL"];path=Path(self.tmp.name)/"api-redis.sqlite3"
+        with patch.dict(os.environ,{"NEURAFLUX_API_HISTORY_DB":str(path),"NEURAFLUX_REDIS_URL":url}):
+            port=self.start(self.model,self.sha)
+            result=local_api(port,TOKEN,"/v1/generate-text",{"text":"cache fixture","max_new_tokens":2})
+            self.assertTrue(result["history_recorded"]);self.assertEqual(result["redis_projection"],"queued")
+            deadline=time.monotonic()+10
+            while True:
+                data=local_api(port,TOKEN,"/v1/history")
+                if data["source"]=="redis" or time.monotonic()>=deadline:break
+                time.sleep(.1)
+            self.assertEqual(data["source"],"redis")
+            namespace,_=Journal(path).pending(0);key="neuraflux:exchanges:"+namespace
+            client=redis_client(url)
+            try:
+                self.assertEqual(client.xlen(key),1);client.delete(key)
+                fallback=local_api(port,TOKEN,"/v1/history");self.assertEqual(fallback["source"],"sqlite");self.assertEqual(fallback["events"],data["events"])
+            finally:client.delete(key);client.close()
+
     def test_unrecognised_model_refuses_chat(self):
         model=Path(self.tmp.name)/"plain.gguf";sha=make_gguf(model,text_vocab=True);port=self.start(model,sha,32)
         self.assertIsNone(local_api(port,TOKEN,"/v1/models")["data"][0]["chat_template"])

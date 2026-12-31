@@ -11,6 +11,7 @@ from .desktop_launcher import LocalAPIError,parse_ready,launch_command,local_api
 
 from .conversation import MODES,HISTORY_LIMIT,HISTORY_BYTES,format_metric,make_payload,validate_history
 from .private_history import save_private_atomic
+from .exchange_journal import Journal, default_path, session_id, redis_client, flush
 BG="#101720"; PANEL="#18232f"; INK="#edf3fa"; MUTED="#a5b4c6"; ACCENT="#7ce6ce"; BORDER="#33475b"; ERROR="#ffb0ac"
 
 class NativeStudio:
@@ -18,6 +19,11 @@ class NativeStudio:
         self.root=root;self.events=queue.Queue();self.proc=None;self.token=None;self.port=None;self.info=None;self.profile=None
         self.session=0;self.loading=False;self.preparing=False;self.busy=False;self.cancel_prepare=None;self.started_at=None;self.turns=[];self.last_error="";self.closed=False;self.auto_retry=False;self.health_inflight=False;self.last_health_check=0.0
         self.request_mode=MODES[0];self.request_sha=""
+        self.history_id=session_id();self.journal=None;self.redis_url=os.environ.get("NEURAFLUX_REDIS_URL","");self.relay_busy=False
+        self.remember=tk.BooleanVar(root,value=os.environ.get("NEURAFLUX_NO_HISTORY")!="1");self.history_status=tk.StringVar(root,value="Local history off")
+        if self.remember.get():
+            try:self.journal=Journal(os.environ.get("NEURAFLUX_DESKTOP_HISTORY_DB") or default_path());self.history_status.set("Local history on" + (" / Redis configured" if self.redis_url else ""))
+            except (OSError,ValueError):self.remember.set(False);self.history_status.set("Local history unavailable")
         root.title("Neuraflux · Native Studio");root.geometry("1180x800");root.minsize(890,650);root.configure(bg=BG)
         self.model=tk.StringVar(root);self.sha=tk.StringVar(root);self.context=tk.StringVar(root,value="512");self.ram=tk.StringVar(root,value="2048");self.gpu=tk.StringVar(root,value="0");self.nvrtc=tk.StringVar(root);self.backend=tk.StringVar(root,value="hybrid");self.deadline=tk.StringVar(root,value="120");self.manual=tk.BooleanVar(root,value=False)
         self.mode=tk.StringVar(root,value=MODES[0]);self.max_tokens=tk.StringVar(root,value="64");self.connection=tk.StringVar(root,value="● No model loaded");self.notice=tk.StringVar(root,value="Select a local GGUF. Hardware and safe defaults are chosen automatically.");self.config_text=tk.StringVar(root,value="Automatic · awaiting model");self.endpoint=tk.StringVar(root,value="Start a model to enable the local API");self.progress_text=tk.StringVar(root,value="Idle");self.model_title=tk.StringVar(root,value="No model selected")
@@ -70,6 +76,8 @@ class NativeStudio:
             telemetry.columnconfigure(idx,weight=1);card=ttk.Frame(telemetry,style="Panel.TFrame",padding=10);card.grid(row=0,column=idx,sticky="nsew",padx=(0 if idx==0 else 4,0));ttk.Label(card,text=title,style="Muted.TLabel").pack(anchor="w");ttk.Label(card,textvariable=self.metrics[key],style="Card.TLabel").pack(anchor="w")
         toolbar=ttk.Frame(workspace);toolbar.grid(row=1,column=0,sticky="ew",pady=(0,6));toolbar.columnconfigure(0,weight=1);ttk.Label(toolbar,text="03 / CONVERSATION",style="Status.TLabel").grid(row=0,column=0,sticky="w")
         self.new_button=ttk.Button(toolbar,text="New chat",command=self.new_history);self.new_button.grid(row=0,column=1,padx=3);self.open_button=ttk.Button(toolbar,text="Open transcript",command=self.open_history);self.open_button.grid(row=0,column=2,padx=3);self.save_button=ttk.Button(toolbar,text="Save transcript",command=self.save_history);self.save_button.grid(row=0,column=3,padx=3)
+        self.history_button=ttk.Button(toolbar,text="History",command=self.show_history);self.history_button.grid(row=0,column=4,padx=3)
+        self.history_check=ttk.Checkbutton(toolbar,text="Save locally",variable=self.remember,command=self.toggle_history);self.history_check.grid(row=1,column=1,columnspan=2,sticky="w");ttk.Label(toolbar,textvariable=self.history_status,foreground=MUTED).grid(row=1,column=3,columnspan=2,sticky="e")
         chat=ttk.Frame(workspace,style="Panel.TFrame",padding=10);chat.grid(row=2,column=0,sticky="nsew");chat.rowconfigure(0,weight=1);chat.columnconfigure(0,weight=1)
         self.transcript=tk.Text(chat,state="disabled",bg=PANEL,fg=INK,relief="flat",highlightthickness=0,wrap="word",font=("TkDefaultFont",12),padx=14,pady=12,selectbackground=BORDER,insertbackground=INK);self.transcript.grid(row=0,column=0,sticky="nsew");scroll=ttk.Scrollbar(chat,orient="vertical",command=self.transcript.yview);scroll.grid(row=0,column=1,sticky="ns");self.transcript.configure(yscrollcommand=scroll.set)
         for role,color in (("user","#bcd8ff"),("assistant",ACCENT),("error",ERROR),("system",MUTED)):self.transcript.tag_configure(role,foreground=color,font=("TkDefaultFont",10,"bold"),spacing1=9)
@@ -108,7 +116,7 @@ class NativeStudio:
         self.backend_box.configure(state="readonly" if not blocked and self.manual.get() else "disabled");self.nvrtc_btn.configure(state="normal" if not blocked and self.manual.get() and sys.platform=="win32" else "disabled")
         for w in (self.copy_url,self.copy_token,self.browser_button):w.configure(state="normal" if ready else "disabled")
         self.send_button.configure(state="normal" if ready and not self.busy else "disabled");self.mode_box.configure(state="readonly" if not self.busy else "disabled");self.max_entry.configure(state="normal" if not self.busy else "disabled")
-        for w in (self.new_button,self.open_button,self.save_button):w.configure(state="disabled" if self.busy else "normal")
+        for w in (self.new_button,self.open_button,self.save_button,self.history_button,self.history_check):w.configure(state="disabled" if self.busy else "normal")
 
     def prepare_load(self):
         if self.preparing or self.proc is not None or not self.model.get():return
@@ -141,6 +149,7 @@ class NativeStudio:
         self.notice.set(profile.note);self.connection.set("● Loading engine");self.progress.configure(mode="indeterminate");self.progress.start(12);self.progress_text.set("Loading model");self.started_at=time.perf_counter()
         try:
             cmd=launch_command(path,digest,profile.context,profile.ram_mib,profile.gpu_mib,profile.nvrtc,backend=profile.backend,port=0,deadline_s=profile.deadline_s,desktop_private=True,pins=getattr(profile,"nvrtc_pins",None));token=secrets.token_urlsafe(32);env=dict(os.environ,NEURAFLUX_API_TOKEN=token);flags=getattr(subprocess,"CREATE_NO_WINDOW",0) if sys.platform=="win32" else 0
+            env.pop("NEURAFLUX_API_HISTORY_DB",None);env.pop("NEURAFLUX_REDIS_URL",None)
             child=subprocess.Popen(cmd,env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,encoding="utf-8",errors="replace",creationflags=flags)
         except Exception as exc:self.loading=False;self._idle(f"Cannot start engine: {exc}");return
         self.proc=child;self.port=None;self.token=token;session=self.session;self._buttons()
@@ -188,7 +197,61 @@ class NativeStudio:
     def _insert(self,role,value):
         self.transcript.configure(state="normal");head={"user":"YOU","assistant":"NEURAFLUX","error":"REQUEST REFUSED","system":"LOCAL STUDIO"}[role];self.transcript.insert("end",head+"\n",role);self.transcript.insert("end",(value or "(Empty text continuation)")+"\n\n","body");self.transcript.configure(state="disabled");self.transcript.see("end")
     def _add(self,role,value,mode,sha):
-        self.turns.append({"role":role,"text":value,"mode":mode,"model_sha256":sha});self._insert(role,value)
+        turn={"role":role,"text":value,"mode":mode,"model_sha256":sha};self.turns.append(turn);self._insert(role,value)
+        if self.remember.get():self.persist_turn(turn)
+    def persist_turn(self,turn):
+        if self.journal is None:return
+        try:
+            self.journal.append(self.history_id,"turn",turn,project=bool(self.redis_url))
+            self.history_status.set("Saved locally"+(" / Redis queued" if self.redis_url else ""))
+            if self.redis_url and not self.relay_busy:
+                self.relay_busy=True;journal=self.journal;url=self.redis_url
+                def project():
+                    client=None
+                    try:
+                        client=redis_client(url);flush(journal,client);result="Saved locally / Redis pending" if journal.pending(1)[1] else "Saved locally / Redis cache updated"
+                    except Exception:result="Saved locally / Redis pending"
+                    finally:
+                        if client is not None:client.close()
+                        self.events.put(("history_relay",None,result))
+                threading.Thread(target=project,daemon=True).start()
+        except Exception:self.history_status.set("Local history NOT saved; export transcript")
+    def toggle_history(self):
+        # Never backfill the private portion of a conversation automatically.
+        self.history_id=session_id()
+        if self.remember.get():
+            try:self.journal=Journal(os.environ.get("NEURAFLUX_DESKTOP_HISTORY_DB") or default_path());self.history_status.set("Local history on (future turns only)")
+            except Exception:self.remember.set(False);self.history_status.set("Local history unavailable")
+        else:self.history_status.set("Local history off; existing history retained")
+    def show_history(self):
+        if self.busy or self.journal is None:return
+        try:rows=self.journal.conversations()
+        except Exception:self.history_status.set("History unavailable");return
+        if not rows:self.history_status.set("No saved conversations");return
+        window=tk.Toplevel(self.root);window.title("Saved local conversations");window.geometry("550x330")
+        box=tk.Listbox(window);box.pack(fill="both",expand=True,padx=12,pady=12)
+        for ident,created,count in rows:box.insert("end",f"{time.strftime('%Y-%m-%d %H:%M',time.localtime(created/1000))} | {count} events | {ident[:8]}")
+        def resume():
+            if not box.curselection():return
+            if self.busy:return
+            ident=rows[box.curselection()[0]][0]
+            try:
+                turns=validate_history({"format":"neuraflux-desktop-history-v1","turns":self.journal.turns(ident)})
+                if self.turns and not messagebox.askyesno("Open saved chat?","Replace the current view? Unsaved private turns will not be retained.",parent=window):return
+                self.history_id=ident;self._replace_history(turns);window.destroy();self.history_status.set("Saved chat opened")
+            except Exception:self.history_status.set("Saved conversation invalid")
+        def delete():
+            if self.busy or not box.curselection():return
+            ident=rows[box.curselection()[0]][0]
+            if not messagebox.askyesno("Delete saved chat?","Remove this conversation from SQLite? Redis copies, if enabled, expire separately. This cannot be undone.",parent=window):return
+            try:
+                self.journal.delete_conversation(ident)
+                if self.history_id==ident:self.history_id=session_id();self._replace_history([])
+                window.destroy();self.history_status.set("Saved local conversation deleted")
+            except Exception:self.history_status.set("Local deletion failed")
+        ttk.Button(window,text="Open selected chat",command=resume).pack(pady=5)
+        ttk.Button(window,text="Delete saved local chat",command=delete).pack(pady=5)
+        box.bind("<Double-Button-1>",lambda event:resume())
     def send(self):
         if self.busy or self.info is None or self.proc is None:return
         if len(self.turns)>HISTORY_LIMIT-2:self.notice.set("Conversation is full. Save it and start a new chat.");return
@@ -215,6 +278,8 @@ class NativeStudio:
         try:
             while True:
                 kind,session,*data=self.events.get_nowait()
+                if kind=="history_relay":
+                    self.relay_busy=False;self.history_status.set(data[0]);continue
                 if session!=self.session:continue
                 if kind=="hash_progress":self.progress.configure(value=data[0]);self.progress_text.set(f"Hash {data[0]:.0f}%")
                 elif kind=="prepared":self._start_engine(*data)
@@ -262,7 +327,8 @@ class NativeStudio:
         for turn in turns:self._insert(turn["role"],turn["text"])
         if not turns:self._insert("system","New conversation. No previous turns will be sent.")
     def new_history(self):
-        if not self.busy and (not self.turns or messagebox.askyesno("New chat?","Clear the current conversation? Save a transcript first if you need it.")):self._replace_history([])
+        if not self.busy and (not self.turns or messagebox.askyesno("New chat?","Start a new chat? Saved history remains available.")):
+            self.history_id=session_id();self._replace_history([])
     def save_history(self):
         if self.busy:return
         path=filedialog.asksaveasfilename(title="Save local transcript",defaultextension=".json",filetypes=[("Neuraflux transcript","*.json")])
@@ -280,7 +346,10 @@ class NativeStudio:
         try:
             with Path(path).open("rb") as f:raw=f.read(HISTORY_BYTES+1)
             if len(raw)>HISTORY_BYTES:raise ValueError("Transcript too large.")
-            self._replace_history(validate_history(json.loads(raw)));self.notice.set("Transcript opened. Conversation mode sends only successful turns for the same verified model.")
+            self.history_id=session_id();self._replace_history(validate_history(json.loads(raw)));
+            if self.remember.get():
+                for turn in self.turns:self.persist_turn(turn)
+            self.notice.set("Transcript opened. Conversation mode sends only successful turns for the same verified model.")
         except (OSError,ValueError,TypeError,RecursionError,UnicodeError) as exc:self.notice.set(f"Transcript refused: {exc}")
     def copy_endpoint(self):
         if self.port and self.info:self.root.clipboard_clear();self.root.clipboard_append(f"http://127.0.0.1:{self.port}");self.notice.set("Local API endpoint copied.")
@@ -291,7 +360,7 @@ class NativeStudio:
             try:webbrowser.open_new_tab(f"http://127.0.0.1:{self.port}/gui/")
             except webbrowser.Error:self.notice.set(f"Optional browser: http://127.0.0.1:{self.port}/gui/")
     def close(self):
-        if (self.proc is not None or self.preparing) and not messagebox.askyesno("Close Neuraflux?","Closing stops the local engine. Unsaved transcript remains only in memory."):return
+        if (self.proc is not None or self.preparing) and not messagebox.askyesno("Close Neuraflux?","Closing stops the local engine. Saved local history remains available; private turns are not saved."):return
         self.stop();self.dispose()
     def dispose(self):
         self.closed=True

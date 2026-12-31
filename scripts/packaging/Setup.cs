@@ -27,6 +27,9 @@ static class Setup
     const string NumPyUrl = "https://files.pythonhosted.org/packages/5d/0f/5648117945a8b89ded72d2abf3a11e7911854659246d932996c332f8b4a1/numpy-2.6.0-cp315-cp315-win_amd64.whl";
     const string NumPyHash = "002ad0765dbfce4f8e3320583656825fd1c20e436d4988ee4d23a9cdf6d61a7f";
     const long NumPySize = 14278311;
+    const string RedisUrl = "https://files.pythonhosted.org/packages/e4/ac/32e3a507056214c5432fd1912784d1ba69330b0eef434873531c5b467994/redis-8.2.1-py3-none-any.whl";
+    const string RedisHash = "950fa56fe0e16d12f82ab793875f7516dcb3d0d42151accbdfed5a8775c971b1";
+    const long RedisSize = 752147;
     static Form progressWindow;
     static Label progressLabel;
     static ProgressBar progressBar;
@@ -161,10 +164,17 @@ static class Setup
             if(archive.Entries.Any(e=>e.FullName.Contains(".data/")))throw new IOException("Unsupported wheel data layout.");
         Progress("Extracting verified NumPy wheel...",0);
         installed.AddRange(ExtractArchive(File.OpenRead(wheel),packages).Select(x=>"runtime/Lib/site-packages/"+x));
-        File.Delete(wheel);Directory.Delete(downloads,false);
+        File.Delete(wheel);
+        Progress("Downloading optional Redis client from PyPI...",0);
+        string redisWheel=VerifiedDownload(RedisUrl,RedisHash,RedisSize,downloads,testCache);
+        using(var stream=File.OpenRead(redisWheel))
+        using(var archive=new ZipArchive(stream,ZipArchiveMode.Read,false))
+            if(archive.Entries.Any(e=>e.FullName.Contains(".data/")))throw new IOException("Unsupported Redis wheel layout.");
+        installed.AddRange(ExtractArchive(File.OpenRead(redisWheel),packages).Select(x=>"runtime/Lib/site-packages/"+x));
+        File.Delete(redisWheel);Directory.Delete(downloads,false);
         // Verify the exact private runtime, the real native GUI and its branding
         // before any rename, shortcut, or registry entry.
-        Progress("Testing private Python, NumPy and native chat...",80);
+        Progress("Testing private Python, NumPy, Redis client and native chat...",80);
         var info=new ProcessStartInfo(Path.Combine(staging,"Neuraflux.exe"),"--smoke-test");
         info.WorkingDirectory=staging;info.UseShellExecute=false;info.CreateNoWindow=true;
         using(var process=Process.Start(info)) {
@@ -362,7 +372,7 @@ static class Setup
             string testCache=null;
             if(args.Length>=2&&args[0]=="--test-install") {destination=Canonical(args[1]);test=true; int i=Array.IndexOf(args,"--test-cache"); if(i>=0){if(i+1>=args.Length)throw new ArgumentException("Missing test cache path.");testCache=Canonical(args[i+1]);}}
             else if(args.Any(x=>x!="--quiet"))throw new ArgumentException("Unrecognized Setup argument.");
-            if(!quiet&&MessageBox.Show("Install Neuraflux "+Version+" for this user?\n\n"+destination+"\n\nOne-time internet download: about 50 MB from python.org and PyPI, verified by SHA-256. No administrator, separate Python installation or PATH changes are needed. Models are not included.","Neuraflux Setup",MessageBoxButtons.YesNo,MessageBoxIcon.Information)!=DialogResult.Yes)return 0;
+            if(!quiet&&MessageBox.Show("Install Neuraflux "+Version+" for this user?\n\n"+destination+"\n\nOne-time internet download: about 51 MB from python.org and PyPI, verified by SHA-256. No administrator, separate Python installation or PATH changes are needed. Models are not included.","Neuraflux Setup",MessageBoxButtons.YesNo,MessageBoxIcon.Information)!=DialogResult.Yes)return 0;
             if(!quiet)OpenProgress();
             try{return Install(destination,!test,quiet,testCache);}finally{if(progressWindow!=null){progressWindow.Close();progressWindow.Dispose();progressWindow=null;}}
         } catch(Exception e) {

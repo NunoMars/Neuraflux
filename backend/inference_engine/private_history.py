@@ -55,5 +55,9 @@ def save_private_atomic(path,raw):
             stream.write(raw);stream.flush();os.fsync(stream.fileno())
         # Same directory: replacement is atomic, and source ACL/mode is retained.
         os.replace(temp,target)
+        if os.name!="nt":
+            directory_fd=os.open(directory,os.O_RDONLY|getattr(os,"O_DIRECTORY",0))
+            try:os.fsync(directory_fd)
+            finally:os.close(directory_fd)
     finally:
         if temp.exists():temp.unlink()
