@@ -68,7 +68,7 @@
   "scripts/packaging/linux-requirements.txt": "9ea4b86ddf4e0398a6bb4bedeb9bcb185544baaf8bf9efeeb0d5d94e88396ed9",
   "scripts/packaging/neuraflux-launch": "110287fa1f2038ecae5e142dd54e03b0af556095b1370d2c1306730f40b73e89",
   "scripts/packaging/render_brand.py": "e17f67cf3cf8795a5349525cf784abce98144123407c1fe74fd6a3d0d6a5faad",
-  "scripts/packaging/test_desktop_install.py": "bf980bc8998083205023a5f48ac3abfea72b9d7d932360c3512165c8ecdeeabf",
+  "scripts/packaging/test_desktop_install.py": "991771dfc56a04be25ddaa7efb4ba35b0dec6827847cde3a29266c0fbcc4de66",
   "scripts/packaging/uninstall-neuraflux.sh": "82d670e5b7bc2eb6bb548ead4053d70b965c0fbee9bd670db67b54ba6ca92953",
   "scripts/test_gui_browser.mjs": "9801c13e966bfe4d4cacc87debc8dcdcfc997845f22f16f816462444d3a5ca05",
   "scripts/validate_native_real.py": "fae6d7c53e8e1a6253301f05b10d79cea6fcb8efab6e875882324b6dd4ff8905",

@@ -93,11 +93,12 @@ class InstallationTests(unittest.TestCase):
 
     def test_uninstall_failure_metadata_retained_and_retry(self):
         self.module.install(self.root,True)
-        original=Path.unlink
+        path_class=type(self.root)
+        original=path_class.unlink
         def fail(path,*args,**kwargs):
-            if path==self.root/"owned.txt":raise PermissionError("locked")
+            if path.name=="owned.txt" and path.parent.resolve()==self.root.resolve():raise PermissionError("locked")
             return original(path,*args,**kwargs)
-        with patch.object(Path,"unlink",new=fail):
+        with patch.object(path_class,"unlink",new=fail):
             with self.assertRaises(PermissionError):self.module.uninstall(self.root,True)
         self.assertTrue((self.root/self.module.MARKER).exists())
         self.assertTrue(self.link.exists())
