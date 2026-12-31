@@ -37,7 +37,7 @@ The companion NeuraVium research integration has separately demonstrated real Lo
 
 ## Install the desktop app
 
-- **Windows x64:** download the standalone `Setup.exe` and its SHA-256 from the release, then double-click to install for your user. Python, Tk and NumPy are bundled; no administrator or external Python install required. The installer is unsigned.
+- **Windows x64:** download the small `Setup.exe` and its SHA-256 from the release, then double-click to install for your user. Setup downloads pinned Python, Tk and NumPy directly from their official sources (about 50 MB once); no administrator or separate Python installation required. After setup inference is local. The installer is unsigned.
 - **Linux x86_64 (Ubuntu 24.04):** the release packaging supports a `.deb` and a portable archive; availability depends on the Ubuntu build and install checks. System GUI libraries remain required. See the [installation guide](docs/INSTALLERS.md) for precise support and removal instructions.
 - Model weights and optional NVIDIA runtimes are not bundled. Only download models and runtimes from sources you trust.
 
@@ -123,4 +123,4 @@ Neuraflux is the execution runtime. NeuraVium is the separate adaptive orchestra
 
 ## License
 
-Apache License 2.0. Model weights and third-party runtimes remain subject to their own licenses. The source repository contains no model weights or third-party runtimes. Desktop installer bundles include CPython, Tk and NumPy under their respective licenses; NVIDIA runtimes and model weights are not bundled.
+Apache License 2.0. Model weights and third-party runtimes remain subject to their own licenses. The source repository contains no model weights or third-party runtimes. The Windows setup downloads third-party runtimes directly from upstream; the Linux packages include CPython and NumPy with license notices. NVIDIA runtimes and model weights are not bundled.
