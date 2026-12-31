@@ -19,7 +19,7 @@ import threading
 import time
 from types import SimpleNamespace
 
-from .continuous_batch import ContinuousGGUF,ContinuousQ8GGUF,ContinuousScheduler
+from .continuous_batch import ContinuousGGUF,ContinuousQ8GGUF,ContinuousPinnedGGUF,ContinuousScheduler
 from .standalone import (MIB,MAX_BODY,HOST_MARGIN,available_ram,bound_header,
                          bounded_int,model_identity,parse_json,validate_tokens)
 
@@ -29,12 +29,12 @@ def validate_batch_options(args):
     bounded_int(args.pending_limit,"total outstanding requests",args.parallel_slots,32)
     bounded_int(args.batch_window_ms,"idle admission window",0,50)
     bounded_int(args.port,"port",1024,65535)
-    if args.backend!="hybrid" or any(getattr(args,k,False) for k in ("adapter_dir","adapter_sha","adapter_ram_mib","adapter_gpu_mib","prefix_cache","lookup","token_only","pinned_io","prefer_pinned_io")):
+    if args.backend!="hybrid" or any(getattr(args,k,False) for k in ("adapter_dir","adapter_sha","adapter_ram_mib","adapter_gpu_mib","prefix_cache","lookup","token_only","prefer_pinned_io")):
         raise ValueError("continuous API supports hybrid token IDs only: no adapters, prefix sharing, lookup or alternate layouts")
     if args.gpu_mib:
         if not (args.direct and args.prefetch and args.stream_gpu and args.nvrtc_sha256 and args.nvrtc_builtins_sha256):
-            raise ValueError("continuous GPU requires Windows Q8 direct/prefetch/stream and pinned NVRTC plus builtins")
-    elif any(getattr(args,k,False) for k in ("direct","prefetch","stream_gpu","q8_batch","borrow_disk")):
+            raise ValueError("continuous GPU requires Windows direct/prefetch/stream and pinned NVRTC plus builtins")
+    elif any(getattr(args,k,False) for k in ("direct","prefetch","stream_gpu","q8_batch","borrow_disk","pinned_io")):
         raise ValueError("continuous CPU requires ordinary mapped GGUF")
 
 
@@ -55,12 +55,16 @@ class BatchRuntime:
                 from .nvrtc_pins import pinned_nvrtc
                 from .q8_batch_cuda import Q8BatchCuda
                 self.stack.enter_context(pinned_nvrtc(args.nvrtc,(args.nvrtc_sha256,args.nvrtc_builtins_sha256)))
-                self.device=self.stack.enter_context(Q8BatchCuda(args.nvrtc,max_bytes=args.gpu_mib*MIB,reserve_bytes=512*MIB))
+                driver=Q8BatchCuda;cls=ContinuousQ8GGUF
+                if getattr(args,"pinned_io",False):
+                    from .quant_cuda import QuantCuda
+                    driver=QuantCuda;cls=ContinuousPinnedGGUF
+                self.device=self.stack.enter_context(driver(args.nvrtc,max_bytes=args.gpu_mib*MIB,reserve_bytes=512*MIB))
                 if self.device.driver_admission()["payload_cap"]<args.gpu_mib*MIB:
                     raise MemoryError("CUDA budget plus physical reserve not available")
-                cls=ContinuousQ8GGUF
                 opts.update(gpu=self.device,gpu_budget=args.gpu_mib*MIB,direct=True,prefetch=True,stream_gpu=True)
             self.engine=self.stack.enter_context(cls(args.model,**opts))
+            if getattr(args,"pinned_io",False):self.engine.enable_pin(1024*MIB)
             self.guard()
         except BaseException:
             self.stack.close();raise
@@ -101,6 +105,7 @@ class Broker:
         cfg=runtime.engine.cfg
         self.cfg=SimpleNamespace(context=cfg.context,vocab=cfg.vocab)
         self.sha=runtime.args.sha256
+        self.pinned_host_bytes=getattr(runtime.engine,"pinned_bytes",0)
         self.limit=runtime.args.pending_limit
         self.deadline_s=runtime.args.deadline_s
         self.window=runtime.args.batch_window_ms/1000
@@ -153,7 +158,7 @@ class Broker:
             return dict(status="faulted" if self.faulted or self.stopped else "ready",
                         mode="continuous_token_ids",slots=self.slots,
                         outstanding_requests=len(self.jobs),capacity=self.limit,
-                        model_sha256=self.sha,**self.stats)
+                        model_sha256=self.sha,pinned_host_bytes=self.pinned_host_bytes,**self.stats)
 
     def run(self):
         """Must run on the same thread that built runtime; no worker owns CUDA."""

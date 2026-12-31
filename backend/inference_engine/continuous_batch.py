@@ -9,7 +9,9 @@ import math
 import time
 import numpy as np
 
-from .independent_batch import IndependentQuantEngine, IndependentGGUF, IndependentQ8GGUF
+from .independent_batch import IndependentQuantEngine, IndependentGGUF, IndependentQ8GGUF, IndependentBatchMixin
+from .general_pinned_borrowed_gguf import GeneralPinnedBorrowedGGUF
+from .packed import ALIGN,align
 
 MAX_PENDING = 32
 MAX_ROWS = 4
@@ -78,6 +80,22 @@ class ContinuousQ8GGUF(IndependentQ8GGUF):
         return super()._plan(ram_budget,gpu_budget,extra_work+self.scheduler_extra_bytes)
 
 
+class ContinuousPinnedGGUF(IndependentBatchMixin,GeneralPinnedBorrowedGGUF):
+    """Explicit general-quant GPU path with budgeted pinned direct read slots."""
+    def __init__(self,*args,pending_limit=8,**kwargs):
+        if type(pending_limit) is not int or not 1<=pending_limit<=MAX_PENDING:
+            raise ValueError("pending limit must be 1..32")
+        if not (kwargs.get("gpu") is not None and kwargs.get("gpu_budget",0)>0 and kwargs.get("direct") and kwargs.get("prefetch") and kwargs.get("stream_gpu")):
+            raise ValueError("requires explicit direct/prefetch/stream GPU mode")
+        self.pending_limit=pending_limit
+        super().__init__(*args,**kwargs)
+
+    def _plan(self,ram_budget,gpu_budget,extra_work):
+        largest=max(r["bytes"] for r in self.manifest["tensors"].values())
+        self.scheduler_extra_bytes=scheduler_reservation(self.cfg.context,self.cfg.vocab,self.pending_limit)
+        return super()._plan(ram_budget,gpu_budget,max(extra_work,2*align(largest+ALIGN))+self.scheduler_extra_bytes)
+
+
 @dataclass
 class _Request:
     key: str
@@ -107,7 +125,7 @@ class ContinuousScheduler:
     Cancellation cannot preempt a kernel, only take effect at batch boundaries.
     """
     def __init__(self, engine, *, clock=time.monotonic):
-        if type(engine) not in (ContinuousQuantEngine,ContinuousGGUF,ContinuousQ8GGUF) or engine.closed:
+        if type(engine) not in (ContinuousQuantEngine,ContinuousGGUF,ContinuousQ8GGUF,ContinuousPinnedGGUF) or engine.closed:
             raise ValueError("a supported live continuous engine is required")
         self.engine = engine
         self.clock = clock

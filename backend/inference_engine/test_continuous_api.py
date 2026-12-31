@@ -216,7 +216,7 @@ class ContinuousAPIContract(unittest.TestCase):
 
     def test_invalid_cli_limits_and_unsupported_options(self):
         for flags in (["--parallel-slots","1"],["--pending-limit","1"],
-                      ["--batch-window-ms","51"],["--batch-prefill","--prefix-cache"]):
+                      ["--batch-window-ms","51"],["--batch-prefill","--prefix-cache"],["--pinned-io"]):
             result=subprocess.run(self.entry+["serve-batch"]+self.common+flags,cwd=BACKEND,env=self.env,
                                   capture_output=True,text=True,timeout=10)
             self.assertEqual(result.returncode,2,result.stderr)
