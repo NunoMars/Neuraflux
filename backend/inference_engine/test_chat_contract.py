@@ -102,7 +102,7 @@ class ChatContractTest(unittest.TestCase):
             if cache is not None:body["cache_session"]=cache
             return local_api(port,TOKEN,"/v1/chat/completions",body)["neuraflux"]
         request("Hello world",session);warm=request("Hello again",session);cold=request("Hello again")
-        self.assertGreater(warm["prefix_cache_tokens"],0);self.assertEqual(warm["tokens"],cold["tokens"]);self.assertEqual(warm["logits_sha256"],cold["logits_sha256"]);self.assertLess(warm["prefill_calls"],cold["prefill_calls"])
+        self.assertGreater(warm["prefix_cache_tokens"],0);self.assertEqual(warm["prefix_cache_tokens"]%4,0);self.assertEqual(warm["tokens"],cold["tokens"]);self.assertEqual(warm["logits_sha256"],cold["logits_sha256"]);self.assertLess(warm["prefill_calls"],cold["prefill_calls"])
         request("Hello world",session);cross=request("Hello again",other);self.assertEqual(cross["prefix_cache_tokens"],0);self.assertEqual(cross["logits_sha256"],cold["logits_sha256"])
         with self.assertRaisesRegex(RuntimeError,"HTTP 400"):request("Hello again","bad-session")
         port2=self.start(self.model,self.sha)

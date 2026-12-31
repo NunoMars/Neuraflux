@@ -40,7 +40,7 @@
   "backend/inference_engine/speculative.py": "0990ebbf2fd93d6700760626902b7d7cad7708bf4591be7a9c0d3ee3967fa1ef",
   "backend/inference_engine/spm_tokenizer.py": "dfc3cc6893b5b59ac604bf76987eb775d24fc15960eb01a31698486e0ce8ebbb",
   "backend/inference_engine/standalone.py": "e0981c5de1dc167fb958f2dce4e9d2652e00a8afa055b34761f2a58555c71295",
-  "backend/inference_engine/test_chat_contract.py": "4013960e8a3600a9fa7ea148268b7000c5490e50a780015b78d68cba5e6a72e1",
+  "backend/inference_engine/test_chat_contract.py": "cca12c318cade82d9e56bdb3d54708ff7b0906caec2fd91dd224354b91210345",
   "backend/inference_engine/test_desktop_hardening.py": "4b149b045b6169269985d254aab13a29718121121311567133daebc64abc48a5",
   "backend/inference_engine/test_exchange_journal.py": "b2b6ff65715b857bb9202c0f3da7124fe0399da3618c1e147c965851f4907f7b",
   "backend/inference_engine/test_gui.py": "907edeb726a44e137e5b2097f8565a7fea65b6063ffdca83608d6c2d88f2decd",
