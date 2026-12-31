@@ -5,13 +5,15 @@ import hashlib,json,os,queue,re,secrets,subprocess,sys,threading,time,webbrowser
 from dataclasses import replace
 from pathlib import Path
 import tkinter as tk
-from tkinter import filedialog,messagebox,ttk
+from tkinter import filedialog,messagebox,ttk,simpledialog
 from .auto_profile import AutoProfile,auto_profile
 from .desktop_launcher import LocalAPIError,parse_ready,launch_command,local_api
 
 from .conversation import MODES,HISTORY_LIMIT,HISTORY_BYTES,format_metric,make_payload,validate_history
 from .private_history import save_private_atomic
 from .exchange_journal import Journal, default_path, session_id, redis_client, flush
+from .updater import check_update,download_update,verify_file,update_directory
+from . import __version__
 BG="#101720"; PANEL="#18232f"; INK="#edf3fa"; MUTED="#a5b4c6"; ACCENT="#7ce6ce"; BORDER="#33475b"; ERROR="#ffb0ac"
 
 class NativeStudio:
@@ -19,16 +21,18 @@ class NativeStudio:
         self.root=root;self.events=queue.Queue();self.proc=None;self.token=None;self.port=None;self.info=None;self.profile=None
         self.session=0;self.loading=False;self.preparing=False;self.busy=False;self.cancel_prepare=None;self.started_at=None;self.turns=[];self.last_error="";self.closed=False;self.auto_retry=False;self.health_inflight=False;self.last_health_check=0.0
         self.request_mode=MODES[0];self.request_sha=""
+        self.update_busy=False;self.available_update=None;self.downloaded_update=None;self.update_status=tk.StringVar(root,value="Updates")
+        self.project_filter=tk.StringVar(root,value="All chats");self.project_ids={"All chats":None,"Unassigned":None};self.chat_rows=[];self.sidebar_refreshing=False;self.model_panel_open=True
         self.history_id=session_id();self.cache_session=session_id();self.journal=None;self.redis_url=os.environ.get("NEURAFLUX_REDIS_URL","");self.relay_busy=False
         self.remember=tk.BooleanVar(root,value=os.environ.get("NEURAFLUX_NO_HISTORY")!="1");self.history_status=tk.StringVar(root,value="Local history off")
         if self.remember.get():
             try:self.journal=Journal(os.environ.get("NEURAFLUX_DESKTOP_HISTORY_DB") or default_path());self.history_status.set("Local history on" + (" / Redis configured" if self.redis_url else ""))
             except (OSError,ValueError):self.remember.set(False);self.history_status.set("Local history unavailable")
-        root.title("Neuraflux · Native Studio");root.geometry("1180x800");root.minsize(890,650);root.configure(bg=BG)
+        root.title(f"Neuraflux {__version__} · Native Studio");root.geometry("1360x820");root.minsize(1080,650);root.configure(bg=BG)
         self.model=tk.StringVar(root);self.sha=tk.StringVar(root);self.context=tk.StringVar(root,value="512");self.ram=tk.StringVar(root,value="2048");self.gpu=tk.StringVar(root,value="0");self.nvrtc=tk.StringVar(root);self.backend=tk.StringVar(root,value="hybrid");self.deadline=tk.StringVar(root,value="120");self.manual=tk.BooleanVar(root,value=False)
         self.mode=tk.StringVar(root,value=MODES[0]);self.max_tokens=tk.StringVar(root,value="64");self.connection=tk.StringVar(root,value="● No model loaded");self.notice=tk.StringVar(root,value="Select a local GGUF. Hardware and safe defaults are chosen automatically.");self.config_text=tk.StringVar(root,value="Automatic · awaiting model");self.endpoint=tk.StringVar(root,value="Start a model to enable the local API");self.progress_text=tk.StringVar(root,value="Idle");self.model_title=tk.StringVar(root,value="No model selected")
         self.metrics={key:tk.StringVar(root,value="—") for key in ("rate","count","elapsed","ram","gpu")}
-        self._style();self._layout();self._buttons();root.protocol("WM_DELETE_WINDOW",self.close);self.after_id=root.after(100,self.poll)
+        self._style();self._layout();self.refresh_sidebar();self._buttons();root.protocol("WM_DELETE_WINDOW",self.close);self.after_id=root.after(100,self.poll)
 
     def _style(self):
         s=ttk.Style(self.root);s.theme_use("clam")
@@ -40,7 +44,7 @@ class NativeStudio:
 
     def _layout(self):
         r=self.root;shell=ttk.Frame(r,padding=18);shell.pack(fill="both",expand=True);shell.columnconfigure(1,weight=1);shell.rowconfigure(1,weight=1)
-        header=ttk.Frame(shell);header.grid(row=0,column=0,columnspan=2,sticky="ew",pady=(0,15));header.columnconfigure(1,weight=1)
+        header=ttk.Frame(shell);header.grid(row=0,column=0,columnspan=3,sticky="ew",pady=(0,15));header.columnconfigure(1,weight=1)
         try:
             import base64
             from importlib.resources import files
@@ -51,7 +55,19 @@ class NativeStudio:
         except (OSError,tk.TclError):
             tk.Label(header,text="N",bg=ACCENT,fg="#102a24",font=("TkDefaultFont",23,"bold"),width=2,padx=3,pady=2).grid(row=0,column=0,rowspan=2,padx=(0,10))
         ttk.Label(header,text="Neuraflux / Local Studio",style="Title.TLabel").grid(row=0,column=1,sticky="w");ttk.Label(header,text="Native application · private local inference",foreground=MUTED).grid(row=1,column=1,sticky="w");ttk.Label(header,textvariable=self.connection,style="Status.TLabel").grid(row=0,column=2,rowspan=2,sticky="e")
-        side=ttk.Frame(shell,style="Panel.TFrame",padding=15);side.grid(row=1,column=0,sticky="nsw",padx=(0,12));side.columnconfigure(0,weight=1)
+        self.update_button=ttk.Button(header,textvariable=self.update_status,command=self.update_action);self.update_button.grid(row=0,column=3,rowspan=2,padx=(8,0))
+        self.model_toggle=ttk.Button(header,text="Model / API",command=self.toggle_model_panel);self.model_toggle.grid(row=0,column=4,rowspan=2,padx=(8,0))
+        nav=ttk.Frame(shell,style="Panel.TFrame",padding=10);nav.grid(row=1,column=0,sticky="ns",padx=(0,10));nav.columnconfigure(0,weight=1);nav.rowconfigure(4,weight=1)
+        ttk.Label(nav,text="CONVERSATIONS",style="Accent.TLabel").grid(row=0,column=0,sticky="w")
+        self.sidebar_new=ttk.Button(nav,text="+ New chat",style="Primary.TButton",command=self.new_history);self.sidebar_new.grid(row=1,column=0,sticky="ew",pady=(8,4))
+        self.project_new=ttk.Button(nav,text="+ New project",command=self.new_project);self.project_new.grid(row=2,column=0,sticky="ew",pady=4)
+        self.project_box=ttk.Combobox(nav,textvariable=self.project_filter,values=tuple(self.project_ids),state="readonly",width=23);self.project_box.grid(row=3,column=0,sticky="ew",pady=(4,6));self.project_box.bind("<<ComboboxSelected>>",lambda _:self.refresh_sidebar())
+        self.chat_list=tk.Listbox(nav,bg=BG,fg=INK,selectbackground=BORDER,highlightthickness=0,relief="flat",width=25,exportselection=False,activestyle="none");self.chat_list.grid(row=4,column=0,sticky="nsew");self.chat_list.bind("<<ListboxSelect>>",self.select_sidebar_chat)
+        self.chat_rename=ttk.Button(nav,text="Rename selected chat",command=self.rename_current);self.chat_rename.grid(row=5,column=0,sticky="ew",pady=(6,3))
+        self.chat_move=ttk.Button(nav,text="Move to project filter",command=self.move_current);self.chat_move.grid(row=6,column=0,sticky="ew",pady=3)
+        self.chat_delete=ttk.Button(nav,text="Delete saved chat",command=self.delete_current);self.chat_delete.grid(row=7,column=0,sticky="ew",pady=3)
+        ttk.Label(nav,text="Projects organize chats; no shared context.",style="Muted.TLabel",wraplength=180).grid(row=8,column=0,sticky="w",pady=(8,0))
+        side=ttk.Frame(shell,style="Panel.TFrame",padding=15);self.model_panel=side;side.grid(row=1,column=2,sticky="nse",padx=(10,0));side.columnconfigure(0,weight=1)
         def label(row,text=None,var=None,style="Muted.TLabel",**kw):ttk.Label(side,text=text,textvariable=var,style=style,wraplength=275,**kw).grid(row=row,column=0,sticky="ew",pady=3)
         label(0,"01 / LOCAL MODEL",style="Accent.TLabel");label(1,var=self.model_title,style="Panel.TLabel",font=("TkDefaultFont",13,"bold"))
         self.select_button=ttk.Button(side,text="Choose & load GGUF…",style="Primary.TButton",command=self.choose_model);self.select_button.grid(row=2,column=0,sticky="ew")
@@ -88,7 +104,7 @@ class NativeStudio:
         self.prompt=tk.Text(composer,height=4,bg=BG,fg=INK,insertbackground=INK,highlightbackground=BORDER,relief="flat",wrap="word",font=("TkDefaultFont",12),padx=10,pady=8);self.prompt.grid(row=1,column=0,sticky="ew",pady=(8,6));self.prompt.bind("<Control-Return>",lambda event:(self.send(),"break")[1])
         self.send_button=ttk.Button(composer,text="Generate ↗",style="Primary.TButton",command=self.send);self.send_button.grid(row=1,column=1,sticky="ns",padx=(8,0),pady=(8,6))
         self.progress=ttk.Progressbar(composer,mode="indeterminate",length=130);self.progress.grid(row=2,column=0,sticky="ew",pady=(2,0));ttk.Label(composer,textvariable=self.progress_text,style="Muted.TLabel").grid(row=2,column=1,sticky="e",padx=(8,0));ttk.Label(composer,text="Ctrl+Enter to send · final response, not streamed",style="Muted.TLabel").grid(row=3,column=0,sticky="w",pady=(5,0));self.options_button=ttk.Button(composer,text="Chat options ▸",command=self.toggle_options);self.options_button.grid(row=3,column=1,sticky="e",pady=(5,0))
-        ttk.Label(shell,textvariable=self.notice,foreground=MUTED,wraplength=1080,justify="left").grid(row=2,column=0,columnspan=2,sticky="ew",pady=(10,0))
+        ttk.Label(shell,textvariable=self.notice,foreground=MUTED,wraplength=1080,justify="left").grid(row=2,column=0,columnspan=3,sticky="ew",pady=(10,0))
 
     def toggle_options(self):
         self.options_open=not self.options_open
@@ -116,7 +132,7 @@ class NativeStudio:
         self.backend_box.configure(state="readonly" if not blocked and self.manual.get() else "disabled");self.nvrtc_btn.configure(state="normal" if not blocked and self.manual.get() and sys.platform=="win32" else "disabled")
         for w in (self.copy_url,self.copy_token,self.browser_button):w.configure(state="normal" if ready else "disabled")
         self.send_button.configure(state="normal" if ready and not self.busy else "disabled");self.mode_box.configure(state="readonly" if not self.busy else "disabled");self.max_entry.configure(state="normal" if not self.busy else "disabled")
-        for w in (self.new_button,self.open_button,self.save_button,self.history_button,self.history_check):w.configure(state="disabled" if self.busy else "normal")
+        for w in (self.new_button,self.open_button,self.save_button,self.history_button,self.history_check,self.sidebar_new,self.project_new,self.chat_rename,self.chat_move,self.chat_delete,self.chat_list):w.configure(state="disabled" if self.busy else "normal")
 
     def prepare_load(self):
         if self.preparing or self.proc is not None or not self.model.get():return
@@ -199,10 +215,93 @@ class NativeStudio:
     def _add(self,role,value,mode,sha):
         turn={"role":role,"text":value,"mode":mode,"model_sha256":sha};self.turns.append(turn);self._insert(role,value)
         if self.remember.get():self.persist_turn(turn)
+    def toggle_model_panel(self):
+        self.model_panel_open=not self.model_panel_open
+        if self.model_panel_open:self.model_panel.grid()
+        else:self.model_panel.grid_remove()
+
+    def _current_project(self):return self.project_ids.get(self.project_filter.get())
+
+    def refresh_sidebar(self):
+        self.sidebar_refreshing=True
+        old_state=str(self.chat_list.cget('state'))
+        self.chat_list.configure(state='normal')
+        try:
+            if self.journal is None:return
+            old=self.project_filter.get();self.project_ids={"All chats":None,"Unassigned":None}
+            self.project_ids.update({name:ident for ident,name in self.journal.projects()})
+            if old not in self.project_ids:old="All chats"
+            self.project_box.configure(values=tuple(self.project_ids));self.project_filter.set(old)
+            self.chat_rows=self.journal.list_chats(self._current_project(),all_chats=old=="All chats")
+            self.chat_list.delete(0,"end")
+            for idx,(ident,title,project,updated,name) in enumerate(self.chat_rows):
+                self.chat_list.insert("end",("["+name+"] " if name and old=="All chats" else "")+title)
+                if ident==self.history_id:self.chat_list.selection_set(idx);self.chat_list.see(idx)
+        except Exception:self.history_status.set("Saved chat list unavailable")
+        finally:self.chat_list.configure(state=old_state);self.sidebar_refreshing=False
+
+    def select_sidebar_chat(self,event=None):
+        if self.sidebar_refreshing or self.busy or self.journal is None or not self.chat_list.curselection():return
+        ident=self.chat_rows[self.chat_list.curselection()[0]][0]
+        if ident==self.history_id:return
+        try:
+            if not self.remember.get() and self.turns and not messagebox.askyesno("Switch chat?","Private unsaved turns will be lost from this view. Continue?"):self.refresh_sidebar();return
+            turns=validate_history({"format":"neuraflux-desktop-history-v1","turns":self.journal.turns(ident)})
+            self.history_id=ident;self._replace_history(turns);self.history_status.set("Saved chat opened");self.refresh_sidebar()
+        except Exception:self.history_status.set("Saved conversation invalid")
+
+    def new_project(self):
+        if self.journal is None:return
+        name=simpledialog.askstring("New project","Project name (local only)",parent=self.root)
+        if name is None:return
+        try:self.journal.create_project(name);self.refresh_sidebar();self.project_filter.set(name.strip());self.refresh_sidebar()
+        except Exception:self.history_status.set("Project could not be created")
+
+    def rename_current(self):
+        if self.journal is None or self.busy:return
+        title=simpledialog.askstring("Rename chat","Conversation title",parent=self.root)
+        if title is None:return
+        try:self.journal.rename_chat(self.history_id,title);self.refresh_sidebar()
+        except Exception:self.history_status.set("No saved chat selected or title invalid")
+
+    def move_current(self):
+        if self.journal is None or self.busy:return
+        if self.project_filter.get()=="All chats":self.history_status.set("Select a destination project or Unassigned");return
+        try:self.journal.move_chat(self.history_id,self._current_project());self.refresh_sidebar()
+        except Exception:self.history_status.set("Saved chat could not be moved")
+
+    def delete_current(self):
+        if self.journal is None or self.busy:return
+        if not messagebox.askyesno("Delete saved chat?","Delete this chat from local SQLite? Redis copies, if enabled, expire separately. Cannot be undone."):return
+        try:self.journal.delete_conversation(self.history_id);self.history_id=session_id();self._replace_history([]);self.refresh_sidebar()
+        except Exception:self.history_status.set("Local deletion failed")
+
+    def update_action(self):
+        if self.update_busy:return
+        if self.downloaded_update is not None:
+            if self.busy or self.loading or self.preparing or self.proc is not None:
+                self.notice.set("Stop the current model before opening the verified installer.");return
+            update,path=self.downloaded_update
+            if not messagebox.askyesno("Install Neuraflux update?",f"Open verified {update.tag} installer? This is a new installation, not an overwrite. Windows Setup is unsigned; keep OS protections enabled. Your models and local history are outside the installation."):return
+            try:
+                path=verify_file(path,update)
+                if os.name=="nt":subprocess.Popen([str(path)],shell=False)
+                else:subprocess.Popen(["xdg-open",str(path)],shell=False)
+                self.notice.set("Verified installer opened. Complete installation in its own window.")
+            except Exception:self.notice.set("Could not open verified installer; file retained in updates directory.")
+            return
+        self.update_busy=True;self.update_status.set("Checking…" if self.available_update is None else "Downloading…")
+        candidate=self.available_update
+        def work():
+            try:
+                if candidate is None:self.events.put(("update_checked",None,check_update()))
+                else:self.events.put(("update_downloaded",None,candidate,download_update(candidate,update_directory())))
+            except Exception:self.events.put(("update_failed",None))
+        threading.Thread(target=work,daemon=True).start()
     def persist_turn(self,turn):
         if self.journal is None:return
         try:
-            self.journal.append(self.history_id,"turn",turn,project=bool(self.redis_url))
+            self.journal.append(self.history_id,"turn",turn,project=bool(self.redis_url),chat_project=self._current_project());self.refresh_sidebar()
             self.history_status.set("Saved locally"+(" / Redis queued" if self.redis_url else ""))
             if self.redis_url and not self.relay_busy:
                 self.relay_busy=True;journal=self.journal;url=self.redis_url
@@ -223,6 +322,7 @@ class NativeStudio:
             try:self.journal=Journal(os.environ.get("NEURAFLUX_DESKTOP_HISTORY_DB") or default_path());self.history_status.set("Local history on (future turns only)")
             except Exception:self.remember.set(False);self.history_status.set("Local history unavailable")
         else:self.history_status.set("Local history off; existing history retained")
+        self.refresh_sidebar()
     def show_history(self):
         if self.busy or self.journal is None:return
         try:rows=self.journal.conversations()
@@ -246,7 +346,7 @@ class NativeStudio:
             if not messagebox.askyesno("Delete saved chat?","Remove this conversation from SQLite? Redis copies, if enabled, expire separately. This cannot be undone.",parent=window):return
             try:
                 self.journal.delete_conversation(ident)
-                if self.history_id==ident:self.history_id=session_id();self._replace_history([])
+                if self.history_id==ident:self.history_id=session_id();self._replace_history([]);self.refresh_sidebar()
                 window.destroy();self.history_status.set("Saved local conversation deleted")
             except Exception:self.history_status.set("Local deletion failed")
         ttk.Button(window,text="Open selected chat",command=resume).pack(pady=5)
@@ -273,12 +373,21 @@ class NativeStudio:
         self._add("assistant",output,self.request_mode,self.request_sha);self.metrics["rate"].set(format_metric(result.get("tokens_per_generation_s")));self.metrics["count"].set(str(len(result["tokens"])));self.metrics["elapsed"].set(format_metric(result.get("generation_s")));self.metrics["ram"].set(format_metric(result.get("host_available_min_mib")))
         peak=result.get("gpu_peak_payload_bytes");self.metrics["gpu"].set(format_metric(peak/1048576 if peak is not None else None));self.notice.set(f"Completed · {len(result['tokens'])} tokens. GPU metric is tracked payload; RAM is minimum physically available for this request. "+self.request_notice+(f" Reused {result['prefix_cache_tokens']} cached prompt tokens." if result.get("prefix_cache_tokens") else "")+(" Generated control delimiters neutralized." if result.get("neutralized_control_delimiters") else ""));self._finish_request()
     def _finish_request(self):
-        self.busy=False;self.started_at=None;self.progress.stop();self.progress.configure(mode="determinate",value=0);self.progress_text.set("Ready");self._buttons()
+        self.busy=False;self.started_at=None;self.progress.stop();self.progress.configure(mode="determinate",value=0);self.progress_text.set("Ready");self._buttons();self.refresh_sidebar()
     def poll(self):
         if self.closed:return
         try:
             while True:
                 kind,session,*data=self.events.get_nowait()
+                if kind=="update_failed":
+                    self.update_busy=False;self.update_status.set("Updates" if self.available_update is None else "Retry download");self.notice.set("Update check or download failed; no installer executed.");continue
+                if kind=="update_checked":
+                    self.update_busy=False;self.available_update=data[0]
+                    self.update_status.set("Download update" if data[0] else "Updates")
+                    self.notice.set(f"{data[0].tag} available ({'prerelease' if data[0].prerelease else 'release'}); click Download update to verify the installer." if data[0] else "You have the newest available version for this platform.");continue
+                if kind=="update_downloaded":
+                    self.update_busy=False;self.downloaded_update=(data[0],data[1]);self.update_status.set("Install update")
+                    self.notice.set("Update downloaded and verified against both published SHA-256 values. Click Install update when your model is stopped.");continue
                 if kind=="history_relay":
                     self.relay_busy=False;self.history_status.set(data[0]);continue
                 if session!=self.session:continue
@@ -329,7 +438,7 @@ class NativeStudio:
         if not turns:self._insert("system","New conversation. No previous turns will be sent.")
     def new_history(self):
         if not self.busy and (not self.turns or messagebox.askyesno("New chat?","Start a new chat? Saved history remains available.")):
-            self.history_id=session_id();self._replace_history([])
+            self.history_id=session_id();self._replace_history([]);self.refresh_sidebar()
     def save_history(self):
         if self.busy:return
         path=filedialog.asksaveasfilename(title="Save local transcript",defaultextension=".json",filetypes=[("Neuraflux transcript","*.json")])

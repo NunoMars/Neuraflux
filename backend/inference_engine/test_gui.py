@@ -179,6 +179,14 @@ class GuiTest(unittest.TestCase):
                 ui.save_button.invoke();raw=history_path.read_bytes();self.assertNotIn(ui.token.encode(),raw);self.assertEqual(len(validate_history(json.loads(raw))),4)
                 from .exchange_journal import Journal
                 self.assertEqual(Journal(Path(self.tmp.name)/"desktop.sqlite3").turns(ui.history_id),ui.turns)
+                old_id=ui.history_id;old_turns=list(ui.turns)
+                project=ui.journal.create_project("Fixture Project")
+                ui.refresh_sidebar();ui.project_filter.set("Fixture Project");ui.refresh_sidebar()
+                ui.move_current();self.assertEqual(ui.journal.list_chats(project,all_chats=False)[0][0],old_id)
+                ui.new_button.invoke();self.assertEqual(ui.turns,[])
+                self.assertEqual(len(ui.chat_rows),1)
+                ui.chat_list.selection_clear(0,"end");ui.chat_list.selection_set(0);ui.select_sidebar_chat()
+                self.assertEqual(ui.history_id,old_id);self.assertEqual(ui.turns,old_turns)
                 ui.new_button.invoke();self.assertEqual(ui.turns,[])
                 ui.open_button.invoke();self.assertEqual(len(ui.turns),4)
                 port,token=ui.port,ui.token;old_session,old_info=ui.session,ui.info

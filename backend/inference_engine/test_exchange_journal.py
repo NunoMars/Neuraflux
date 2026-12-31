@@ -68,6 +68,26 @@ class ExchangeJournalTest(unittest.TestCase):
         self.j.append(self.a,"turn",{"text":"desktop fixture"});self.j.append(self.b,"exchange",{"text":"api fixture"})
         self.assertEqual([e["payload"]["text"] for e in self.j.recent(5,kind="exchange")],["api fixture"])
 
+    def test_projects_chat_titles_persistence_and_filters(self):
+        p=self.j.create_project("Research")
+        q=self.j.create_project("Writing")
+        self.j.append(self.a,"turn",{"role":"user","text":"First question"},chat_project=p)
+        self.j.append(self.a,"turn",{"role":"assistant","text":"First answer"},chat_project=q)
+        self.j.append(self.b,"turn",{"role":"user","text":"General question"})
+        self.j.append(session_id(),"exchange",{"prompt":"API only"})
+        j=Journal(self.path)
+        self.assertEqual(len(j.list_chats()),2)
+        self.assertEqual(j.list_chats(p,all_chats=False)[0][:3],(self.a,"First question",p))
+        self.assertEqual(j.list_chats(None,all_chats=False)[0][0],self.b)
+        self.assertEqual(j.list_chats(q,all_chats=False),[])
+        j.rename_chat(self.a,"Renamed")
+        j.move_chat(self.a,q)
+        self.assertEqual(j.list_chats(q,all_chats=False)[0][:3],(self.a,"Renamed",q))
+        with self.assertRaises(ValueError):j.move_chat(self.a,session_id())
+        j.delete_conversation(self.a)
+        self.assertEqual(Journal(self.path).list_chats(q,all_chats=False),[])
+        self.assertEqual(j.turns(self.b)[0]["text"],"General question")
+
     def test_validation_and_size_reject(self):
         for ident,kind,payload in [('bad','turn',{}),(self.a,'bogus',{}),(self.a,'turn',{'text':'a'*140000})]:
             with self.assertRaises(ValueError):self.j.append(ident,kind,payload)

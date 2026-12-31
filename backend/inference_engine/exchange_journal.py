@@ -89,6 +89,16 @@ class Journal:
                 db.commit()
             db.execute("PRAGMA trusted_schema=OFF")
             db.execute("CREATE TABLE IF NOT EXISTS deleted (conversation TEXT PRIMARY KEY)")
+            db.execute("CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY,name TEXT NOT NULL COLLATE NOCASE UNIQUE,created INTEGER NOT NULL)")
+            db.execute("CREATE TABLE IF NOT EXISTS chats (id TEXT PRIMARY KEY,title TEXT NOT NULL,project TEXT,created INTEGER NOT NULL,updated INTEGER NOT NULL)")
+            # Non-destructive 0.9.6 migration; API exchange events are not chats.
+            for ident,created,updated in db.execute("SELECT conversation,MIN(created),MAX(created) FROM events WHERE kind='turn' AND conversation NOT IN (SELECT id FROM chats) GROUP BY conversation").fetchall():
+                row=db.execute("SELECT payload FROM events WHERE conversation=? AND kind='turn' ORDER BY seq LIMIT 1",(ident,)).fetchone()
+                title='New chat'
+                try:
+                    obj=json.loads(row[0]);title=self._title(obj.get('text','')) if obj.get('role')=='user' else title
+                except (ValueError,TypeError,AttributeError):pass
+                db.execute("INSERT OR IGNORE INTO chats VALUES (?,?,NULL,?,?)",(ident,title,created,updated))
             yield db
             if write:
                 db.commit()
@@ -97,7 +107,7 @@ class Journal:
                     raise ValueError("History capacity reached; export older conversations before continuing")
                 save_private_atomic(self.path, raw)
 
-    def append(self, conversation, kind, payload, *, project=False):
+    def append(self, conversation, kind, payload, *, project=False, chat_project=None):
         if not isinstance(conversation,str) or not ID.fullmatch(conversation) or kind not in {"turn", "exchange", "new"}:
             raise ValueError("Invalid conversation or event kind")
         body = json.dumps(payload, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
@@ -105,9 +115,61 @@ class Journal:
             raise ValueError("History event exceeds its limit")
         with self._db(write=True) as db:
             if db.execute("SELECT 1 FROM deleted WHERE conversation=?",(conversation,)).fetchone():raise ValueError("Conversation has been deleted")
+            now=time.time_ns()//1_000_000
+            if kind=="turn":
+                if chat_project is not None and not db.execute("SELECT 1 FROM projects WHERE id=?",(chat_project,)).fetchone():raise ValueError("Unknown project")
+                db.execute("INSERT OR IGNORE INTO chats VALUES (?,?,?,?,?)",(conversation,"New chat",chat_project,now,now))
+                if isinstance(payload,dict) and payload.get("role")=="user":
+                    db.execute("UPDATE chats SET title=? WHERE id=? AND title='New chat'",(self._title(payload.get("text","")),conversation))
+                db.execute("UPDATE chats SET updated=? WHERE id=?",(now,conversation))
             row = db.execute("INSERT INTO events(conversation,kind,payload,created,pending) VALUES (?,?,?,?,?)",
                              (conversation,kind,body,time.time_ns()//1_000_000,int(project)))
             return row.lastrowid
+
+    @staticmethod
+    def _title(text):
+        if not isinstance(text,str):return "New chat"
+        cleaned=" ".join(text.split())
+        return cleaned[:80] or "New chat"
+
+    @staticmethod
+    def _name(text):
+        if not isinstance(text,str) or not text.strip() or len(text.strip())>80 or any(ord(x)<32 for x in text):raise ValueError("Name must be 1-80 ordinary characters")
+        return text.strip()
+
+    def projects(self):
+        with self._db() as db:return db.execute("SELECT id,name FROM projects ORDER BY name,id LIMIT 100").fetchall()
+
+    def create_project(self,name):
+        name=self._name(name)
+        if name.casefold() in ("all chats","unassigned"):raise ValueError("Reserved project name")
+        ident=session_id()
+        with self._db(write=True) as db:
+            if db.execute("SELECT COUNT(*) FROM projects").fetchone()[0]>=100:raise ValueError("Project limit reached")
+            db.execute("INSERT INTO projects VALUES (?,?,?)",(ident,name,time.time_ns()//1_000_000))
+        return ident
+
+    def create_chat(self,conversation,project=None,title="New chat"):
+        if not isinstance(conversation,str) or not ID.fullmatch(conversation):raise ValueError("Invalid conversation")
+        now=time.time_ns()//1_000_000
+        with self._db(write=True) as db:
+            if db.execute("SELECT 1 FROM deleted WHERE conversation=?",(conversation,)).fetchone():raise ValueError("Conversation has been deleted")
+            if project is not None and not db.execute("SELECT 1 FROM projects WHERE id=?",(project,)).fetchone():raise ValueError("Unknown project")
+            db.execute("INSERT OR IGNORE INTO chats VALUES (?,?,?,?,?)",(conversation,self._name(title),project,now,now))
+
+    def list_chats(self,project=None,*,all_chats=True):
+        with self._db() as db:
+            return db.execute("SELECT c.id,c.title,c.project,c.updated,p.name FROM chats c LEFT JOIN projects p ON c.project=p.id WHERE (? OR c.project IS ?) ORDER BY c.updated DESC,c.id LIMIT 100",(int(all_chats),project)).fetchall()
+
+    def rename_chat(self,ident,title):
+        title=self._name(title)
+        with self._db(write=True) as db:
+            if db.execute("UPDATE chats SET title=? WHERE id=?",(title,ident)).rowcount!=1:raise ValueError("Unknown chat")
+
+    def move_chat(self,ident,project):
+        with self._db(write=True) as db:
+            if project is not None and not db.execute("SELECT 1 FROM projects WHERE id=?",(project,)).fetchone():raise ValueError("Unknown project")
+            if db.execute("UPDATE chats SET project=? WHERE id=?",(project,ident)).rowcount!=1:raise ValueError("Unknown chat")
 
     def latest(self):
         with self._db() as db:
@@ -130,6 +192,7 @@ class Journal:
         with _locked(self.projection_lock), self._db(write=True) as db:
             db.execute("INSERT OR IGNORE INTO deleted VALUES (?)",(conversation,))
             count=db.execute("DELETE FROM events WHERE conversation=?",(conversation,)).rowcount
+            db.execute("DELETE FROM chats WHERE id=?",(conversation,))
             db.commit();db.execute("VACUUM")
             return count
 
