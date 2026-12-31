@@ -754,7 +754,7 @@ def parser():
     p = argparse.ArgumentParser(prog="neuraflux", description="Neuraflux local research engine (GGUF token IDs)")
     subs = p.add_subparsers(dest="cmd", required=True)
     subs.add_parser("gui-launch", help="open the optional desktop launcher (Tk requires a graphical desktop)")
-    for cmd in ("inspect", "generate", "serve"):
+    for cmd in ("inspect", "generate", "serve", "serve-batch"):
         sub = subs.add_parser(cmd)
         sub.add_argument("--model", required=True)
         sub.add_argument("--sha256", required=True)
@@ -787,6 +787,10 @@ def parser():
     source.add_argument("--tokens", help="JSON array of existing token IDs")
     source.add_argument("--text", help="ordinary raw text; supported Llama/SentencePiece vocabulary only")
     subs.choices["generate"].add_argument("--max-new-tokens", type=int, required=True)
+    subs.choices["serve-batch"].add_argument("--port",type=int,default=8766)
+    subs.choices["serve-batch"].add_argument("--parallel-slots",type=int,default=2)
+    subs.choices["serve-batch"].add_argument("--pending-limit",type=int,default=8)
+    subs.choices["serve-batch"].add_argument("--batch-window-ms",type=int,default=5)
     subs.choices["serve"].add_argument("--port", type=int, default=8765)
     subs.choices["serve"].add_argument("--desktop-ready",action="store_true",help=argparse.SUPPRESS)
     subs.choices["serve"].add_argument("--gui", action="store_true", help="enable the local browser interface (same model and token; no external access)")
@@ -803,6 +807,12 @@ def main(argv=None):
         if args.cmd == "inspect":
             print(json.dumps(inspect_model(args), allow_nan=False))
             return 0
+        if args.cmd == "serve-batch":
+            token=os.environ.get("NEURAFLUX_API_TOKEN","")
+            if not re.fullmatch(r"[A-Za-z0-9_-]{32,128}",token):
+                raise ValueError("NEURAFLUX_API_TOKEN must be 32-128 URL-safe characters")
+            from .continuous_api import serve_batch
+            return serve_batch(args,token)
         if args.cmd == "serve":
             if args.desktop_ready:
                 if args.port != 0:raise ValueError("desktop readiness requires child-owned ephemeral port")

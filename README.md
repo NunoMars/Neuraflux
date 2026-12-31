@@ -125,6 +125,60 @@ neuraflux serve --gui --model model.gguf --sha256 MODEL_SHA256 --ram-mib 2048 --
 
 Open `http://127.0.0.1:8765/gui/` and use the same local bearer token. This optional interface is same-origin only, does not expose a file browser API, does not store prompts or tokens, and does not request external services. The original CLI and HTTP routes are preserved. A native desktop application and web GUI are included in the deterministic zip application; native launch is `python neuraflux.pyz gui-launch`. No Python runtime, model, or NVIDIA redistributable is bundled in the source/zipapp distribution.
 
+## Continuous token-ID API (experimental, explicitly opt-in)
+
+`serve-batch` is a separate, local-only service; the existing `serve`,
+native chat and plain-text APIs remain unchanged. Continuous scheduling
+admits new requests while other generations are running, shares weight
+passes across independent slots, and allocates private KV for each slot.
+There is no cross-session prefix sharing, persistence, browser/CORS access
+or automatic migration to this mode.
+
+```bash
+# Set NEURAFLUX_API_TOKEN in your terminal environment to a random,
+# URL-safe 32–128 character secret, then:
+neuraflux serve-batch --model model.gguf --sha256 MODEL_SHA256 --context 128 \
+  --ram-mib 3072 --parallel-slots 2 --pending-limit 8 --batch-window-ms 5 --port 8766
+```
+
+The authenticated `POST http://127.0.0.1:8766/v1/batch/generate` accepts
+only JSON `{"tokens":[1,2,3],"max_new_tokens":4}` (raw integer token IDs).
+Use independent concurrent HTTP requests, each with
+`Authorization: Bearer <NEURAFLUX_API_TOKEN>`. Responses include generated
+tokens, exact per-request logits digest and durations including queue time.
+Authenticated `GET /health` reports global batch steps, scheduled rows,
+multi-slot steps and cumulative engine read counters; those counters are
+not attributed to individual clients.
+
+Limits: 2–4 simultaneous independent KV slots, 2–32 total outstanding
+requests (must be at least the slot count), 0–50 ms idle coalescing
+window, 128 generated token maximum, and a bounded HTTP listener. 429 is
+admission saturation; 408 is a deadline including time queued. A timeout
+does not interrupt a running kernel; the owner clears its slot on a
+safe boundary. Disconnection does not imply immediate cancellation.
+A shared engine fault fails all pending requests, requiring restart.
+No OpenAI chat/text compatibility, model downloads, background execution,
+or external serving are offered on this route.
+
+Windows GPU mode is experimental and requires dense Q8_0 matrices,
+explicit direct/prefetch/streaming, a positive GPU budget and verified
+NVRTC + builtins SHA-256 pins. Example (replace every placeholder with
+verified local values):
+
+```powershell
+neuraflux serve-batch --model MODEL.gguf --sha256 MODEL_SHA256 --context 64 `
+  --ram-mib 3072 --gpu-mib 2304 --direct --prefetch --stream-gpu `
+  --nvrtc NVRTC.dll --nvrtc-sha256 NVRTC_SHA256 --nvrtc-builtins-sha256 BUILTINS_SHA256 `
+  --parallel-slots 2 --pending-limit 3 --deadline-s 120 --port 8766
+```
+
+CPU synthetic tests use a real CLI listener, concurrent HTTP submissions,
+strictly equal greedy tokens and logits digests versus serial generation,
+queue overload/deadline isolation, slot reuse, auth/host checks and a
+real zipapp launch. The GPU HTTP path still requires validation on the
+target machine; previously measured research-engine batching results do
+not establish end-to-end HTTP throughput or general model compatibility.
+
 ## Supported scope and limitations
 
 Dense Llama-style RoPE/RMSNorm/SwiGLU architecture, including validated MHA and GQA configurations. GGUF Q4_0, Q8_0 and supported Q6_K/FP16 paths, subject to strict tensor, tokenizer and backend checks. Not all model families, quantization variants, chat templates or architectures are supported. Numerical parity and throughput are separate criteria. Long contexts and concurrent public serving need further qualification.

@@ -29,7 +29,7 @@ jobs:
       - name: Verify source hashes
         run: python -c "import json, hashlib, pathlib; m=json.loads(pathlib.Path('SOURCE_MANIFEST.json').read_bytes()); assert all(hashlib.sha256(pathlib.Path(p).read_bytes()).hexdigest()==h for p,h in m.items())"
       - name: Run standalone tests
-        run: python -m unittest inference_engine.test_standalone inference_engine.test_spm_tokenizer_contract inference_engine.test_gui inference_engine.test_chat_contract inference_engine.test_desktop_hardening inference_engine.test_exchange_journal inference_engine.test_updater inference_engine.test_local_agent inference_engine.test_local_agent_dialog
+        run: python -m unittest inference_engine.test_standalone inference_engine.test_spm_tokenizer_contract inference_engine.test_gui inference_engine.test_chat_contract inference_engine.test_desktop_hardening inference_engine.test_exchange_journal inference_engine.test_updater inference_engine.test_local_agent inference_engine.test_local_agent_dialog inference_engine.test_continuous_api
       - name: Build offline zipapp
         run: python scripts/build_neuraflux_standalone.py neuraflux.pyz
 
