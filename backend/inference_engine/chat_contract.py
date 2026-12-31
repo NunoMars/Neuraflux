@@ -17,13 +17,23 @@ def detect_template(path):
     return None
 
 
+def contains_control_marker(text):
+    return "<|" in text or "|>" in text
+
+
+def neutralize_generated_markers(text):
+    """Keep generated text readable without feeding marker delimiters back as controls."""
+    count=text.count("<|")+text.count("|>")
+    return text.replace("<|","‹|").replace("|>","|›"),count
+
+
 def validate_messages(messages):
     if not isinstance(messages,list) or not 1<=len(messages)<=64:raise ValueError("messages must contain 1–64 text messages")
     expected="user"
     for i,message in enumerate(messages):
         if not isinstance(message,dict) or set(message)!={"role","content"}:raise ValueError("only role and text content are supported")
         role,content=message["role"],message["content"]
-        if not isinstance(content,str) or len(content.encode("utf-8"))>MAX_INPUT_BYTES or re.search(r"<\|[^|]*\|>",content):raise ValueError("message content must be bounded ordinary text without template control markers")
+        if not isinstance(content,str) or len(content.encode("utf-8"))>MAX_INPUT_BYTES or contains_control_marker(content):raise ValueError("message content must be bounded ordinary text without template control markers")
         if role=="system" and i==0:continue
         if role!=expected:raise ValueError("messages must alternate user and assistant, ending in user")
         if role=="user" and not content.strip():raise ValueError("user content must not be empty")

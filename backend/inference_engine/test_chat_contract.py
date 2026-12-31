@@ -30,7 +30,8 @@ class ChatContractTest(unittest.TestCase):
         self.assertEqual(format_metric(0),"0");self.assertEqual(format_metric(None),"Unavailable");self.assertEqual(format_metric(.001),"<0.01")
     def test_auto_profile_budget(self):
         profile=auto_profile(self.model,available_bytes=10000*MIB,gpu_info=(0,"CPU"),nvrtc_path="");self.assertEqual(profile.context,128);self.assertGreater(profile.ram_mib,0);self.assertLessEqual(profile.ram_mib+4096+128,10000);self.assertEqual(profile.gpu_mib,0)
-        profile=auto_profile(self.model,available_bytes=10000*MIB,gpu_info=(4096,"GPU"),nvrtc_path="fixture.dll");self.assertEqual(profile.gpu_mib,2048);self.assertEqual(profile.backend,"hybrid")
+        dll=Path(self.tmp.name)/"nvrtc64_120_0.dll";dll.write_bytes(b"mock runtime");(dll.parent/"nvrtc-builtins64_129.dll").write_bytes(b"mock companion")
+        profile=auto_profile(self.model,available_bytes=10000*MIB,gpu_info=(4096,"GPU"),nvrtc_path=str(dll));self.assertEqual(profile.gpu_mib,2048);self.assertEqual(profile.backend,"hybrid")
         with self.assertRaises(MemoryError):auto_profile(self.model,available_bytes=4096*MIB,gpu_info=(0,"CPU"),nvrtc_path="")
     def test_explicit_nvrtc_pins_refuse_modified_files(self):
         from .auto_profile import installed_nvrtc

@@ -23,6 +23,7 @@ class AutoProfile:
     backend: str
     deadline_s: int
     note: str
+    nvrtc_pins: tuple|None=None
 
 
 def installed_nvrtc():
@@ -103,10 +104,19 @@ def auto_profile(path, *, available_bytes=None, gpu_info=None, nvrtc_path=None):
     # in absolute MiB. Live CUDA admission may still refuse and fall back.
     gpu_cap=min(gpu_free//2,max(0,gpu_free-1024)) if gpu_free<=4096 else min(int(gpu_free*.8),max(0,gpu_free-1536))
     gpu=max(0,min(1024*1024,gpu_cap)) if nvrtc and gpu_free>=1024 else 0
+    pins=None
+    if gpu:
+        from .nvrtc_pins import calculate_pins
+        try:
+            if os.environ.get("NEURAFLUX_NVRTC") and nvrtc_path is None:
+                pins=(os.environ.get("NEURAFLUX_NVRTC_SHA256","").lower(),os.environ.get("NEURAFLUX_NVRTC_BUILTINS_SHA256","").lower())
+                if calculate_pins(nvrtc)!=pins:raise ValueError("explicit NVRTC pin changed")
+            else:pins=calculate_pins(nvrtc)
+        except (OSError,ValueError):gpu=0;nvrtc=""
     if gpu:
         note=f"Automatic hybrid: {name}, {gpu} MiB GPU budget; {ram} MiB RAM budget; model hash and live admission still required."
     elif gpu_free and not nvrtc:
         note=f"Detected {name}, but no installed compatible NVRTC SDK found. Automatic CPU/RAM/file-backed mode selected; advanced CUDA setup optional."
     else:
         note=f"Automatic CPU/RAM/file-backed mode. {name}"
-    return AutoProfile(context,ram,gpu,nvrtc if gpu else "","hybrid",120,note)
+    return AutoProfile(context,ram,gpu,nvrtc if gpu else "","hybrid",120,note,pins if gpu else None)

@@ -7,15 +7,16 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog,messagebox,ttk
 from .auto_profile import AutoProfile,auto_profile
-from .desktop_launcher import engine_ready,free_port,launch_command,local_api
+from .desktop_launcher import LocalAPIError,parse_ready,launch_command,local_api
 
 from .conversation import MODES,HISTORY_LIMIT,HISTORY_BYTES,format_metric,make_payload,validate_history
+from .private_history import save_private_atomic
 BG="#101720"; PANEL="#18232f"; INK="#edf3fa"; MUTED="#a5b4c6"; ACCENT="#7ce6ce"; BORDER="#33475b"; ERROR="#ffb0ac"
 
 class NativeStudio:
     def __init__(self,root):
         self.root=root;self.events=queue.Queue();self.proc=None;self.token=None;self.port=None;self.info=None;self.profile=None
-        self.session=0;self.loading=False;self.preparing=False;self.busy=False;self.cancel_prepare=None;self.started_at=None;self.turns=[];self.last_error="";self.closed=False;self.auto_retry=False
+        self.session=0;self.loading=False;self.preparing=False;self.busy=False;self.cancel_prepare=None;self.started_at=None;self.turns=[];self.last_error="";self.closed=False;self.auto_retry=False;self.health_inflight=False;self.last_health_check=0.0
         self.request_mode=MODES[0];self.request_sha=""
         root.title("Neuraflux · Native Studio");root.geometry("1180x800");root.minsize(890,650);root.configure(bg=BG)
         self.model=tk.StringVar(root);self.sha=tk.StringVar(root);self.context=tk.StringVar(root,value="512");self.ram=tk.StringVar(root,value="2048");self.gpu=tk.StringVar(root,value="0");self.nvrtc=tk.StringVar(root);self.backend=tk.StringVar(root,value="hybrid");self.deadline=tk.StringVar(root,value="120");self.manual=tk.BooleanVar(root,value=False)
@@ -118,7 +119,11 @@ class NativeStudio:
         self.session+=1;session=self.session;cancel=threading.Event();self.cancel_prepare=cancel;self.preparing=True;self.info=None;self.profile=None;self.last_error="";self.auto_retry=False;self.connection.set("● Inspecting model");self.notice.set("Reading GGUF header, detecting hardware and verifying file SHA-256…");self.progress.configure(mode="determinate",maximum=100,value=0);self.progress_text.set("Inspecting");self._buttons()
         def worker():
             try:
-                profile=manual or auto_profile(path);digest=hashlib.sha256();size=path.stat().st_size;done=0;last=0.0
+                profile=manual or auto_profile(path)
+                if profile.gpu_mib and profile.nvrtc_pins is None:
+                    from .nvrtc_pins import calculate_pins
+                    profile=replace(profile,nvrtc_pins=calculate_pins(profile.nvrtc))
+                digest=hashlib.sha256();size=path.stat().st_size;done=0;last=0.0
                 with path.open("rb") as f:
                     while block:=f.read(4*1024*1024):
                         if cancel.is_set():return
@@ -132,28 +137,34 @@ class NativeStudio:
         threading.Thread(target=worker,daemon=True).start()
 
     def _start_engine(self,path,digest,profile):
-        self.preparing=False;self.loading=True;self.profile=profile;self.sha.set(digest);self.context.set(str(profile.context));self.ram.set(str(profile.ram_mib));self.gpu.set(str(profile.gpu_mib));self.nvrtc.set(profile.nvrtc);self.backend.set(profile.backend);self.deadline.set(str(profile.deadline_s));self.config_text.set(f"{profile.backend} · {profile.context} context\n{profile.ram_mib} MiB RAM budget · {profile.gpu_mib} MiB GPU\nSHA-256: {digest[:14]}…")
+        self.session+=1;self.preparing=False;self.loading=True;self.profile=profile;self.info=None;self._clear_metrics();self.health_inflight=False;self.sha.set(digest);self.context.set(str(profile.context));self.ram.set(str(profile.ram_mib));self.gpu.set(str(profile.gpu_mib));self.nvrtc.set(profile.nvrtc);self.backend.set(profile.backend);self.deadline.set(str(profile.deadline_s));self.config_text.set(f"{profile.backend} · {profile.context} context\n{profile.ram_mib} MiB RAM budget · {profile.gpu_mib} MiB GPU\nSHA-256: {digest[:14]}…")
         self.notice.set(profile.note);self.connection.set("● Loading engine");self.progress.configure(mode="indeterminate");self.progress.start(12);self.progress_text.set("Loading model");self.started_at=time.perf_counter()
         try:
-            port=free_port();cmd=launch_command(path,digest,profile.context,profile.ram_mib,profile.gpu_mib,profile.nvrtc,backend=profile.backend,port=port,deadline_s=profile.deadline_s);token=secrets.token_urlsafe(32);env=dict(os.environ,NEURAFLUX_API_TOKEN=token);flags=getattr(subprocess,"CREATE_NO_WINDOW",0) if sys.platform=="win32" else 0
-            child=subprocess.Popen(cmd,env=env,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,encoding="utf-8",errors="replace",creationflags=flags)
+            cmd=launch_command(path,digest,profile.context,profile.ram_mib,profile.gpu_mib,profile.nvrtc,backend=profile.backend,port=0,deadline_s=profile.deadline_s,desktop_private=True,pins=getattr(profile,"nvrtc_pins",None));token=secrets.token_urlsafe(32);env=dict(os.environ,NEURAFLUX_API_TOKEN=token);flags=getattr(subprocess,"CREATE_NO_WINDOW",0) if sys.platform=="win32" else 0
+            child=subprocess.Popen(cmd,env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,encoding="utf-8",errors="replace",creationflags=flags)
         except Exception as exc:self.loading=False;self._idle(f"Cannot start engine: {exc}");return
-        self.proc=child;self.port=port;self.token=token;session=self.session;self._buttons()
+        self.proc=child;self.port=None;self.token=token;session=self.session;self._buttons()
         def read():
             with child.stderr as stream:
                 for line in stream:self.events.put(("log",session,line.strip()))
             self.events.put(("exited",session,child.wait()))
         def wait_ready():
-            while child.poll() is None:
-                if engine_ready(port,token):
-                    try:self.events.put(("ready",session,local_api(port,token,"/gui/status",timeout=5)))
-                    except Exception as exc:self.events.put(("startup_error",session,str(exc)))
-                    return
-                time.sleep(.25)
+            try:
+                with child.stdout as stream:line=stream.readline(4096)
+                if not line or child.poll() is not None:return
+                port=parse_ready(line,child.pid,digest)
+                if child.poll() is not None:return
+                info=local_api(port,token,"/gui/status",timeout=5,private=True)
+                if info.get("status")!="ready" or info.get("model_sha256")!=digest:raise RuntimeError("Unexpected engine status")
+                self.events.put(("ready",session,port,info))
+            except Exception as exc:self.events.put(("startup_error",session,str(exc)))
         threading.Thread(target=read,daemon=True).start();threading.Thread(target=wait_ready,daemon=True).start()
 
+    def _clear_metrics(self):
+        for value in self.metrics.values():value.set("—")
+
     def _idle(self,message):
-        self.progress.stop();self.progress.configure(mode="determinate",value=0);self.progress_text.set("Idle");self.started_at=None;self.connection.set("● No model loaded");self.notice.set(message);self.endpoint.set("Start a model to enable the local API");self.info=None;self.token=None;self.port=None;self.busy=False;self._buttons()
+        self.progress.stop();self.progress.configure(mode="determinate",value=0);self.progress_text.set("Idle");self.started_at=None;self.connection.set("● No model loaded");self.notice.set(message);self.endpoint.set("Start a model to enable the local API");self.info=None;self.token=None;self.port=None;self.busy=False;self.health_inflight=False;self._clear_metrics();self._buttons()
     def stop(self):
         self.session+=1
         if self.cancel_prepare:self.cancel_prepare.set()
@@ -161,10 +172,19 @@ class NativeStudio:
         if self.busy:self._add("error","Generation canceled: engine stopped.",self.request_mode,self.request_sha)
         child=self.proc;self.proc=None
         if child is not None and child.poll() is None:
-            child.terminate()
+            # Parent-owned stdin EOF signals the real Python child even when
+            # Windows venv uses an intermediate executable/redirector.
+            if child.stdin and not child.stdin.closed:child.stdin.close()
             try:child.wait(timeout=5)
-            except subprocess.TimeoutExpired:child.kill();child.wait()
+            except subprocess.TimeoutExpired:
+                self.proc=child;self.loading=True;self._idle("Stopping engine after its current guarded step…")
+                def finish_stop():
+                    if self.closed:return
+                    if child.poll() is None:self.root.after(200,finish_stop);return
+                    if self.proc is child:self.proc=None;self.loading=False;self._idle("Engine stopped. Choose or restart a model to continue.")
+                self.root.after(200,finish_stop);return
         self._idle("Engine stopped. Choose or restart a model to continue.")
+
     def _insert(self,role,value):
         self.transcript.configure(state="normal");head={"user":"YOU","assistant":"NEURAFLUX","error":"REQUEST REFUSED","system":"LOCAL STUDIO"}[role];self.transcript.insert("end",head+"\n",role);self.transcript.insert("end",(value or "(Empty text continuation)")+"\n\n","body");self.transcript.configure(state="disabled");self.transcript.see("end")
     def _add(self,role,value,mode,sha):
@@ -173,20 +193,21 @@ class NativeStudio:
         if self.busy or self.info is None or self.proc is None:return
         if len(self.turns)>HISTORY_LIMIT-2:self.notice.set("Conversation is full. Save it and start a new chat.");return
         value=self.prompt.get("1.0","end-1c");mode=self.mode.get();sha=self.info["model_sha256"]
-        try:route,payload=make_payload(value,mode,self.turns,sha,int(self.max_tokens.get()),self.info["context"],self.info["vocabulary"],self.info.get("chat_template"))
+        notices=[]
+        try:route,payload=make_payload(value,mode,self.turns,sha,int(self.max_tokens.get()),self.info["context"],self.info["vocabulary"],self.info.get("chat_template"),notices)
         except (ValueError,TypeError,RecursionError,UnicodeError) as exc:self.notice.set(str(exc));return
-        self.request_mode=mode;self.request_sha=sha;self._add("user",value,mode,sha);self.prompt.delete("1.0","end");self.busy=True;self.started_at=time.perf_counter();self.metrics["rate"].set("—");self.metrics["count"].set("—");self.metrics["elapsed"].set("0");self.progress.configure(mode="indeterminate");self.progress.start(12);self.progress_text.set("Generating…");self.notice.set("Generation in progress; the engine returns the complete response, not streamed tokens.");self._buttons()
+        self.request_mode=mode;self.request_sha=sha;self._add("user",value,mode,sha);self.prompt.delete("1.0","end");self.busy=True;self.started_at=time.perf_counter();self._clear_metrics();self.metrics["elapsed"].set("0");self.progress.configure(mode="indeterminate");self.progress.start(12);self.progress_text.set("Generating…");self.request_notice=" ".join(notices);self.notice.set("Generation in progress; complete response, not streamed tokens. "+self.request_notice);self._buttons()
         session=self.session;port=self.port;token=self.token;timeout=self.info["deadline_s"]+30
         def run():
-            try:self.events.put(("result",session,local_api(port,token,route,payload,timeout=timeout)))
-            except Exception as exc:self.events.put(("request_error",session,str(exc)))
+            try:self.events.put(("result",session,local_api(port,token,route,payload,timeout=timeout,private=True)))
+            except Exception as exc:self.events.put(("request_error",session,str(exc),getattr(exc,"status",None)))
         threading.Thread(target=run,daemon=True).start()
     def _generation_done(self,result):
         if result.get("object")=="chat.completion":
             output=result["choices"][0]["message"]["content"];result=result["neuraflux"]
         else:output=result.get("text") if isinstance(result.get("text"),str) else json.dumps(result["tokens"])
         self._add("assistant",output,self.request_mode,self.request_sha);self.metrics["rate"].set(format_metric(result.get("tokens_per_generation_s")));self.metrics["count"].set(str(len(result["tokens"])));self.metrics["elapsed"].set(format_metric(result.get("generation_s")));self.metrics["ram"].set(format_metric(result.get("host_available_min_mib")))
-        peak=result.get("gpu_peak_payload_bytes");self.metrics["gpu"].set(format_metric(peak/1048576 if peak is not None else None));self.notice.set(f"Completed · {len(result['tokens'])} tokens. GPU metric is tracked payload; RAM is minimum physically available for this request.");self._finish_request()
+        peak=result.get("gpu_peak_payload_bytes");self.metrics["gpu"].set(format_metric(peak/1048576 if peak is not None else None));self.notice.set(f"Completed · {len(result['tokens'])} tokens. GPU metric is tracked payload; RAM is minimum physically available for this request. "+self.request_notice+(" Generated control delimiters neutralized." if result.get("neutralized_control_delimiters") else ""));self._finish_request()
     def _finish_request(self):
         self.busy=False;self.started_at=None;self.progress.stop();self.progress.configure(mode="determinate",value=0);self.progress_text.set("Ready");self._buttons()
     def poll(self):
@@ -200,18 +221,38 @@ class NativeStudio:
                 elif kind=="prepare_error":self.preparing=False;self._idle(f"Model not loaded: {data[0]}")
                 elif kind=="log":self.last_error=data[0]
                 elif kind=="ready":
-                    self.info=data[0];self.loading=False;self.started_at=None;self.progress.stop();self.progress.configure(mode="determinate",value=0);self.progress_text.set("Ready");self.connection.set("● Engine ready");self.endpoint.set(f"http://127.0.0.1:{self.port}");self.max_tokens.set(str(min(64,max(1,self.info["context"]//4))));self.metrics["ram"].set(format_metric(self.info.get("host_available_mib")));peak=self.info.get("gpu_peak_payload_bytes");self.metrics["gpu"].set(format_metric(peak/1048576 if peak is not None else None));self.notice.set(("Ready · verified Yi chat template selected automatically. " if self.info.get("chat_template") else "Ready · no supported model template; conversation uses generic text roles. ")+(self.profile.note if self.profile else ""));self._buttons()
+                    if self.proc is None or self.proc.poll() is not None or not self.loading:continue
+                    self.port=data[0];self.info=data[1];self.loading=False;self.last_health_check=time.monotonic();self.started_at=None;self.progress.stop();self.progress.configure(mode="determinate",value=0);self.progress_text.set("Ready");self.connection.set("● Engine ready");self.endpoint.set(f"http://127.0.0.1:{self.port}");self.max_tokens.set(str(min(64,max(1,self.info["context"]//4))));self.metrics["ram"].set(format_metric(self.info.get("host_available_mib")));peak=self.info.get("gpu_peak_payload_bytes");self.metrics["gpu"].set(format_metric(peak/1048576 if peak is not None else None));self.notice.set(("Ready · verified Yi chat template selected automatically. " if self.info.get("chat_template") else "Ready · no supported model template; conversation uses generic text roles. ")+(self.profile.note if self.profile else ""));self._buttons()
                 elif kind=="startup_error":self.stop();self.notice.set(f"Engine status unavailable: {data[0]}")
                 elif kind=="exited":
-                    self.proc=None;self.preparing=False
+                    self.session+=1;self.proc=None;self.preparing=False
                     if self.loading and self.profile and self.profile.gpu_mib and not self.manual.get() and not self.auto_retry and any(word in self.last_error.lower() for word in ("cuda","nvrtc","gpu")):
-                        self.auto_retry=True;profile=replace(self.profile,gpu_mib=0,nvrtc="",note=f"Automatic CUDA admission failed ({self.last_error}); retried once with CPU/RAM/file-backed mode.");self._start_engine(self.model.get(),self.sha.get(),profile);continue
+                        self.auto_retry=True;profile=replace(self.profile,gpu_mib=0,nvrtc="",nvrtc_pins=None,note=f"Automatic CUDA admission failed ({self.last_error}); retried once with CPU/RAM/file-backed mode.");self._start_engine(self.model.get(),self.sha.get(),profile);continue
                     self.loading=False
                     if self.busy:self._add("error","Engine exited before the response completed.",self.request_mode,self.request_sha)
                     self._idle(f"Engine exited (code {data[0]}). {self.last_error or 'Check RAM, model compatibility or hardware setup.'}")
-                elif kind=="result":self._generation_done(data[0])
-                elif kind=="request_error":self._add("error",data[0],self.request_mode,self.request_sha);self.notice.set(data[0]+" · Check context, hardware, tokenizer or use token IDs.");self._finish_request()
+                elif kind=="health":
+                    self.health_inflight=False
+                    if data[0]==503 and self.info is not None:
+                        self.stop();self.notice.set("Local engine faulted; restart to restore readiness.")
+                elif kind=="result":
+                    if self.busy and self.proc is not None and self.proc.poll() is None:self._generation_done(data[0])
+                elif kind=="request_error":
+                    if not self.busy:continue
+                    self._add("error",data[0],self.request_mode,self.request_sha);self._clear_metrics();self._finish_request()
+                    if data[1] in (401,403,503,None):
+                        self.stop();self.notice.set(data[0]+" · Engine stopped; restart to restore readiness.")
+                    else:self.notice.set(data[0]+" · Check context, hardware, tokenizer or use token IDs.")
         except queue.Empty:pass
+        if self.info is not None and not self.busy and not self.health_inflight and time.monotonic()-self.last_health_check>=5:
+            self.last_health_check=time.monotonic();self.health_inflight=True;session=self.session;port=self.port;token=self.token
+            def check_health():
+                code=200
+                try:local_api(port,token,"/health",timeout=2,private=True)
+                except LocalAPIError as exc:code=exc.status
+                except Exception:code=None  # external client may own serial engine; timeout is not proof of failure
+                self.events.put(("health",session,code))
+            threading.Thread(target=check_health,daemon=True).start()
         if self.started_at is not None:
             elapsed=time.perf_counter()-self.started_at;self.progress_text.set(f"{'Generating' if self.busy else 'Loading'} · {elapsed:.1f} s")
             if self.busy:self.metrics["elapsed"].set(f"{elapsed:.1f}")
@@ -229,7 +270,7 @@ class NativeStudio:
         try:
             document={"format":"neuraflux-desktop-history-v1","turns":self.turns};validate_history(document);raw=json.dumps(document,ensure_ascii=False,indent=2).encode("utf-8")
             if len(raw)>HISTORY_BYTES:raise ValueError("Transcript too large.")
-            Path(path).write_bytes(raw);self.notice.set("Transcript saved locally. No credentials were included.")
+            save_private_atomic(path,raw);self.notice.set("Transcript saved locally with private file permissions. No credentials were included.")
         except (OSError,ValueError) as exc:self.notice.set(f"Cannot save transcript: {exc}")
     def open_history(self):
         if self.busy:return

@@ -170,8 +170,23 @@ class GuiTest(unittest.TestCase):
                 ui.save_button.invoke();raw=history_path.read_bytes();self.assertNotIn(ui.token.encode(),raw);self.assertEqual(len(validate_history(json.loads(raw))),4)
                 ui.new_button.invoke();self.assertEqual(ui.turns,[])
                 ui.open_button.invoke();self.assertEqual(len(ui.turns),4)
-                port,token=ui.port,ui.token;ui.stop_button.invoke();self.assertFalse(engine_ready(port,token));self.assertEqual(ui.endpoint.get(),"Start a model to enable the local API")
-                completed.append(True);ui.dispose()
+                port,token=ui.port,ui.token;old_session,old_info=ui.session,ui.info
+                # Corrupt only synthetic fixture after admission: real guard failure must
+                # invalidate native readiness, stop engine and clear stale metrics.
+                with self.model.open("ab") as stream:stream.write(b"\0")
+                ui.mode.set(MODES[1]);ui.prompt.insert("1.0","Hello");ui.send_button.invoke()
+                def wait_fault():
+                    try:
+                        if ui.busy or ui.proc is not None:window.after(100,wait_fault);return
+                        self.assertFalse(engine_ready(port,token));self.assertEqual(ui.endpoint.get(),"Start a model to enable the local API")
+                        self.assertIn("Engine stopped",ui.notice.get());ui.events.put(("ready",old_session,port,old_info));ui.events.put(("result",old_session,response));window.after(200,check_idle)
+                    except BaseException as exc:fail(exc)
+                def check_idle():
+                    try:
+                        self.assertIsNone(ui.info);self.assertIsNone(ui.token);self.assertIsNone(ui.port);self.assertTrue(all(v.get()=="—" for v in ui.metrics.values()))
+                        completed.append(True);ui.dispose()
+                    except BaseException as exc:fail(exc)
+                window.after(100,wait_fault)
             except BaseException as exc:fail(exc)
         def timeout():
             if not completed:fail(RuntimeError("native GUI acceptance timed out"))
