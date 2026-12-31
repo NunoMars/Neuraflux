@@ -24,7 +24,7 @@ import time
 
 from .gguf import parse
 from .gguf_direct import GGUFEngine, describe
-from .packed import ALIGN
+from .packed import ALIGN, align
 from .quant import quant_plan
 
 
@@ -115,6 +115,11 @@ def validate_options(args):
         raise ValueError("native uncached reads are currently Windows-only")
     adapter_fields=(getattr(args,"adapter_dir",None),getattr(args,"adapter_sha",None),getattr(args,"adapter_ram_mib",None))
     adapter_gpu=getattr(args,"adapter_gpu_mib",None)
+    if getattr(args,"pinned_io",False):
+        if (args.backend!="hybrid" or not args.gpu_mib or not (args.direct and args.prefetch and args.stream_gpu)
+                or getattr(args,"q8_batch",False) or getattr(args,"borrow_disk",False)
+                or any(v is not None for v in adapter_fields)):
+            raise ValueError("pinned IO requires hybrid direct prefetch GPU streaming without Q8 batch or adapters")
     if getattr(args,"borrow_disk",False):
         if not (getattr(args,"q8_batch",False) and args.direct and args.prefetch and args.stream_gpu):
             raise ValueError("borrow-disk requires hybrid Q8 batch with direct prefetch GPU streaming")
@@ -175,6 +180,7 @@ def placement_for(args, cfg, manifest):
     staging = max(r["bytes"] for key, r in specs.items()
                   if len(r["shape"]) == 2 and key != "embed") if args.stream_gpu else 0
     extra = (max_weight + 2*ALIGN + (max_weight if args.prefetch else 0)) if args.direct else 0
+    if getattr(args,"pinned_io",False):extra=max(extra,2*align(max_weight+ALIGN))
     batch_extra=16*(max(cfg.width,cfg.ffn)+max(cfg.width,cfg.ffn,cfg.vocab)) if getattr(args,"q8_batch",False) else 0
     if batch_extra>=args.gpu_mib*MIB and batch_extra:raise MemoryError("Q8 batch scratch exceeds GPU cap")
     placement = quant_plan(cfg, manifest, args.ram_mib*MIB, args.gpu_mib*MIB-batch_extra,
@@ -289,6 +295,10 @@ class LocalEngine:
                 cfg, manifest = describe(args.model, args.sha256, args.context)
                 placement_for(placement_args, cfg, manifest)
             driver_cls, engine_cls = backend_classes(args.backend)
+            if getattr(args,"pinned_io",False):
+                from .quant_cuda import QuantCuda
+                from .general_pinned_borrowed_gguf import GeneralPinnedBorrowedGGUF
+                driver_cls,engine_cls=QuantCuda,GeneralPinnedBorrowedGGUF
             if getattr(args,"q8_batch",False):
                 from .q8_batch_cuda import Q8BatchCuda
                 from .q8_batch_gguf import Q8BatchGGUF
@@ -321,6 +331,9 @@ class LocalEngine:
                     engine_cls=AdapterGGUFEngine
                 else:options["adapter_gpu_budget"]=args.adapter_gpu_mib*MIB
             self.engine = self.stack.enter_context(engine_cls(args.model, **options))
+            if getattr(args,"pinned_io",False):
+                # Experimental mode fails closed; do not silently advertise a successful pin.
+                self.engine.enable_pin(1024*MIB)
             self.placement = placement_for(placement_args, self.engine.cfg, self.engine.manifest)
             if args.backend in GPU_RESIDENT_BACKENDS:
                 extra=getattr(self.engine,"adapter_bytes",0)+getattr(self.engine,"adapter_scratch",0)
@@ -458,12 +471,12 @@ class LocalEngine:
                 "logical_weight_read_bytes": logical_bytes,
                 "logical_read_basis": "engine read counter" if hybrid else ("resident device embedding, zero request-time host reads" if self.args.backend in ("token-graph","bundle-graph") else "encoded embedding row extent multiplied by executed steps"),
                 "uncached_read_bytes": engine.direct_reader.os_bytes-disk_before if disk_before is not None else None,
-                "borrowed_disk_bytes":getattr(reader,"borrowed_bytes",0)-borrowed_before if getattr(self.args,"borrow_disk",False) else None,
-                "copied_disk_bytes":getattr(reader,"copied_bytes",0)-copied_before if getattr(self.args,"borrow_disk",False) else None,
+                "borrowed_disk_bytes":getattr(reader,"borrowed_bytes",0)-borrowed_before if (getattr(self.args,"borrow_disk",False) or getattr(self.args,"pinned_io",False)) else None,
+                "copied_disk_bytes":getattr(reader,"copied_bytes",0)-copied_before if (getattr(self.args,"borrow_disk",False) or getattr(self.args,"pinned_io",False)) else None,
                 "gpu_h2d_bytes": self.device.h2d-gpu_before if gpu_before is not None else None,
                 "gpu_d2h_bytes": self.device.d2h-gpu_out_before if gpu_out_before is not None else None,
                 "gpu_peak_payload_bytes": self.device.peak if self.device is not None else None,
-                "placement": self.placement,
+                "placement": self.placement, "pinned_host_bytes":getattr(engine,"pinned_bytes",0),
                 "adapter_manifest_sha256":getattr(self.args,"adapter_sha",None),
                 "adapter_payload_bytes":getattr(engine,"adapter_bytes",0),
                 "adapter_ram_cap_bytes":(getattr(self.args,"adapter_ram_mib",None) or 0)*MIB,
@@ -632,7 +645,7 @@ class Handler(BaseHTTPRequestHandler):
                          "gpu_budget_mib": args.gpu_mib, "host_available_mib": host_available,
                          "gpu_peak_payload_bytes": runtime.device.peak if runtime.device is not None else None,
                          "deadline_s": args.deadline_s, "setup_s": runtime.setup_s, "chat_template": runtime.chat_template,
-                         "text_enabled": not getattr(args, "lookup", False), "prefix_cache":getattr(args,"prefix_cache",False), "placement": runtime.placement})
+                         "text_enabled": not getattr(args, "lookup", False), "prefix_cache":getattr(args,"prefix_cache",False),"pinned_io":getattr(runtime.engine,"pinned_bytes",0)>0,"pinned_host_bytes":getattr(runtime.engine,"pinned_bytes",0), "placement": runtime.placement})
 
     def do_GET(self):
         if self.server.gui:
@@ -763,6 +776,7 @@ def parser():
             sub.add_argument("--lookup",action="store_true",help="fixed greedy exact history lookup; hybrid batch-prefill token IDs only")
             sub.add_argument("--q8-batch",action="store_true",help="fused Q8 GPU matvec for two to four positions; explicit GPU scratch")
             sub.add_argument("--borrow-disk",action="store_true",help="two aligned borrowed read buffers; synchronous GPU consumption")
+            sub.add_argument("--pinned-io",action="store_true",help="experimental pinned direct read slots (hybrid GPU streaming, explicit opt-in)")
             sub.add_argument("--token-only", action="store_true", help="token-graph or bundle-graph; omit full-logit digest, retain device finite/greedy checks")
     source=subs.choices["generate"].add_mutually_exclusive_group(required=True)
     source.add_argument("--tokens", help="JSON array of existing token IDs")

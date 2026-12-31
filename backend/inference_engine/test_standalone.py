@@ -121,6 +121,11 @@ class StandaloneTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)
 
+    def test_pinned_io_requires_explicit_hybrid_direct_gpu(self):
+        opts=["--tokens","[1]","--max-new-tokens","1","--pinned-io"]
+        self.assertEqual(self.cli("generate",*opts).returncode,2)
+        self.assertEqual(self.cli("generate",*opts,"--direct","--prefetch").returncode,2)
+
     def test_explicit_lookup_digest_and_refusal(self):
         opts=["--tokens","[1,2,7,1,2,7]","--max-new-tokens","4","--batch-prefill"]
         a=self.cli("generate",*opts)
