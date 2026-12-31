@@ -1,6 +1,14 @@
+<p align="center"><img src="backend/inference_engine/gui/neuraflux-logo.png" alt="Neuraflux logo" width="110"></p>
+
 # Neuraflux
 
 **Run models larger than your GPU. Use the whole machine, not just VRAM.**
+
+Open source · Apache-2.0 · native desktop chat · local API
+
+**[Download the desktop release](https://github.com/NunoMars/Neuraflux/releases)** · [Installation guide](docs/INSTALLERS.md) · [API](#local-api)
+
+Neuraflux Local Studio is designed around one action: select a supported GGUF and chat. The application discovers hardware and chooses conservative settings for you. No command line is required for the packaged app.
 
 Neuraflux is an experimental, independent local execution engine for GGUF language models. It allocates frozen quantized weights across GPU memory, system RAM and file-backed storage, and gives developers a direct CLI and authenticated local HTTP interface. No cloud API, no bundled model weights, no mandatory llama.cpp runtime.
 
@@ -23,9 +31,17 @@ Research on a laptop with an RTX 2050 (4 GiB VRAM), Intel i5-11400H and 24 GiB a
 | Mistral 7B Q8 | Loaded and served across GPU, RAM and disk. |
 | TinyLlama Q4 | Local GPU inference and controlled exact-output experiments. |
 
+On the same laptop, Native Studio 0.9.5 also completed a short real two-token TinyLlama Q4 test through the desktop GUI on the GPU: 571.16 MiB tracked GPU payload and 10.88 tokens/s for the hardened request, with a pinned compatible NVRTC runtime. This is not a representative benchmark.
+
 The companion NeuraVium research integration has separately demonstrated real LoRA optimization on 3B, 7B, 13B and 34B models, including full backward traversals. These are bounded technical pilots, not an assertion of training quality on every workload or general superiority over llama.cpp. This first public preview is the inference runtime; the experimental training integration is not bundled yet.
 
-## Quick start
+## Install the desktop app
+
+- **Windows x64:** download the small `Setup.exe` and its SHA-256 from the release, then double-click to install for your user. Setup downloads pinned Python, Tk and NumPy directly from their official sources (about 50 MB once); no administrator or separate Python installation required. After setup inference is local. The installer is unsigned.
+- **Linux x86_64 (Ubuntu 24.04):** the release packaging supports a `.deb` and a portable archive; availability depends on the Ubuntu build and install checks. System GUI libraries remain required. See the [installation guide](docs/INSTALLERS.md) for precise support and removal instructions.
+- Model weights and optional NVIDIA runtimes are not bundled. Only download models and runtimes from sources you trust.
+
+## Quick start from source / CLI
 
 Python 3.15+ (3.15.3 stable recommended) and NumPy 2.6+ are required. The CUDA path currently uses the Windows NVIDIA driver and an externally supplied compatible NVRTC runtime; no NVIDIA redistributables are bundled.
 
@@ -50,24 +66,42 @@ curl -H "Authorization: Bearer YOUR_TOKEN" -H "Content-Type: application/json" -
 
 Token-ID requests use POST /v1/generate with a JSON array under tokens; check GET /health using the same bearer token. This is a local HTTP interface, not yet an OpenAI-compatible multi-tenant production gateway. Keep it on loopback; do not expose directly on the Internet.
 
-## Local Studio — Windows and Linux
+## Native Local Studio — Windows and Linux
 
-**No web server commands needed for day-to-day use:** install Python 3.15 first, then download/extract this source checkout. On Windows, double-click `launch-neuraflux.cmd`. On Linux, run `./launch-neuraflux.sh` once (if necessary, make it executable with `chmod +x launch-neuraflux.sh`). To add a Linux application menu shortcut, use `./launch-neuraflux.sh --install-desktop` explicitly. The scripts verify Python >=3.15, create a dedicated `.venv-neuraflux` environment in this checkout, install the package and dependencies there, and start the desktop launcher. The first run may download Python packages from the configured package index; no admin rights, global PATH modification, automatic Python download, GPU driver or model download. Linux also needs the Tk binding built for Python 3.15 (distribution packages may only support their bundled Python). On headless systems, use the HTTP CLI instead.
+**Choose a GGUF and start chatting.** The installed `neuraflux-gui` entry point opens a native desktop application, not a browser. The source checkout also supplies a first-run Windows double-click launcher (`launch-neuraflux.cmd`) and Linux launcher (`./launch-neuraflux.sh`, optional `--install-desktop` for a desktop menu entry). They need Python 3.15 with Tk available on the desktop, create a private `.venv-neuraflux` environment, install dependencies and open the application. No admin privileges, global PATH modification, automatic Python/model/driver download, or external inference service. On Linux, install the matching Python 3.15 Tk binding if needed.
 
-If you installed the package yourself, use `neuraflux-gui` directly. On Windows a shortcut to the environment's `neuraflux-gui.exe` or `launch-neuraflux.cmd` provides convenient access. The included generic `neuraflux.desktop` can also be installed manually when that command is already on your Linux desktop session's PATH; the setup helper generates an absolute-path entry for its private environment.
+1. Click **Choose & load GGUF**. The studio reads the model header, detects its supported architecture, calculates a local SHA-256 and chooses a conservative context, host RAM budget and hardware profile automatically. The local checksum pins that file but does not prove its origin; optionally enter a trusted publisher SHA in Advanced before loading. The existing engine verifies it independently.
+2. Automatic hybrid mode uses CPU/RAM/file-backed placement and may use device-zero NVIDIA GPU memory on Windows when free VRAM is observable and an NVRTC SDK already exists. The engine's physical reserves and admission checks remain authoritative. Linux defaults to CPU; CUDA execution is Windows-only in this release. A trusted existing non-SDK runtime can be configured locally by the installer/operator using `NEURAFLUX_NVRTC` (absolute DLL path), `NEURAFLUX_NVRTC_SHA256`, and `NEURAFLUX_NVRTC_BUILTINS_SHA256`; both files must match these pins. The desktop rechecks both binaries in the child immediately before loading CUDA and holds read-only locks on Windows. This is optional and does not change global PATH. Advanced hardware controls are hidden by default. Inadequate memory, unavailable drivers or unsupported architectures produce a refusal instead of guessing.
+3. Type a message and press **Generate** or Ctrl+Enter. The native interface shows actual output count, request throughput, elapsed seconds, physically available host RAM and tracked GPU peak payload when available. It waits for the full response; the progress indicator is indeterminate, not simulated token streaming. Chat options and token limit remain optional and collapsed.
+4. Conversation mode includes earlier successful turns from the same verified model. A detected and verified Yi chat template uses structured messages automatically; elsewhere it is explicit generic plain-text role dialogue, not model-specific template emulation. Plain text continuation and integer token IDs are also available. Transcripts are in memory until you explicitly **Save transcript** (local JSON); **Open transcript** and **New chat** manage local history. No API credentials are included in exported history. Saved files are atomically replaced with private owner-only permissions (POSIX mode 0600 / protected Windows owner-only DACL). Older Yi context pairs may be omitted with an explicit notice when its bounded context window is full; the full transcript is retained. Generated control delimiters are neutralized before reuse.
+5. The same engine exposes authenticated local endpoints while the model is loaded. Copy its actual loopback endpoint and token from the API panel. Stop the model when finished. The browser interface remains optional; choose it explicitly if desired.
 
-1. Browse for an authorized local `.gguf` file. Paste its publisher's SHA-256, or use **Calculate** to pin the existing file (this does not certify its provenance).
-2. Choose context and RAM budget. CPU-only hybrid mode is the default. Windows users with NVIDIA can select an explicit positive GPU budget and compatible NVRTC DLL; Linux is CPU-only in this release. The original memory reserves and validation are unchanged.
-3. Click **Start local studio**. The launcher verifies and loads the model and opens the default browser automatically. Click **Copy access token** and paste it into the browser's connection form. No token is put in the URL or saved by the web UI. The clipboard remains under your control; clear it when finished.
-4. Generate plain text or token IDs, inspect real throughput, and view the available host RAM and engine-tracked GPU payload. Each prompt is independent and uses greedy continuation; chat templates/multi-turn context are not implemented. Unsupported metrics say unavailable. Stop the engine or close the launcher when done. To change the model, stop and choose another GGUF.
+### Local API
 
-The web GUI can also be enabled directly with the existing CLI (including `neuraflux.pyz`):
+With the bearer token and `http://127.0.0.1:PORT` displayed by the desktop application:
+
+```bash
+curl -H "Authorization: Bearer YOUR_TOKEN" http://127.0.0.1:PORT/v1/models
+curl -H "Authorization: Bearer YOUR_TOKEN" -H "Content-Type: application/json" -d '{"text":"Hello","max_new_tokens":16}' http://127.0.0.1:PORT/v1/generate-text
+```
+
+`POST /v1/generate` accepts `{"tokens":[1,2],"max_new_tokens":16}` and `GET /health` checks readiness. The token must be local and never shared externally. Browser origins are rejected by the direct API. The server serializes requests on a single engine and binds exclusively to loopback. The desktop starts the child on an OS-assigned port, verifies readiness from its private process pipe, and uses one-time HMAC proofs for native requests and responses instead of transmitting the bearer. Public local API callers still use the copied bearer. On desktop shutdown, closing the private child input pipe stops generation at an engine guard boundary.
+
+For **the exact verified Yi-1.5-34B-Chat template and matching tokenizer contract** only, `GET /v1/models` reports `chat_template: "yi-chatml-v1"` and the model ID (SHA-256). `POST /v1/chat/completions` accepts alternating user/assistant text messages, an optional leading system message, `max_tokens`, and non-streaming greedy generation (`stream:false`, temperature 0, top_p 1, n 1). The response contains OpenAI-style `choices`, `usage` and a `neuraflux` metrics extension. Unsupported models/fields or streaming are refused; this is a narrow, tested API subset, not universal OpenAI compatibility. No arbitrary GGUF Jinja chat template is executed.
+
+```bash
+curl -H "Authorization: Bearer YOUR_TOKEN" -H "Content-Type: application/json" -d '{"model":"MODEL_ID_FROM_MODELS","messages":[{"role":"user","content":"Hello"}],"max_tokens":16,"stream":false}' http://127.0.0.1:PORT/v1/chat/completions
+```
+
+### Optional browser UI and headless use
+
+The web GUI can still be enabled directly with the existing CLI (including `neuraflux.pyz`):
 
 ```bash
 neuraflux serve --gui --model model.gguf --sha256 MODEL_SHA256 --ram-mib 2048 --port 8765
 ```
 
-Open `http://127.0.0.1:8765/gui/` and use the same local bearer token. The optional interface is same-origin only, does not expose a file browser API, does not store prompts or tokens, and does not request external services. The original `/v1` API remains unchanged and continues to reject browser Origin headers. A GUI is included in the deterministic zip application; its desktop launcher is `python neuraflux.pyz gui-launch`. No installer, Python runtime, model, or NVIDIA redistributable is bundled.
+Open `http://127.0.0.1:8765/gui/` and use the same local bearer token. This optional interface is same-origin only, does not expose a file browser API, does not store prompts or tokens, and does not request external services. The original CLI and HTTP routes are preserved. A native desktop application and web GUI are included in the deterministic zip application; native launch is `python neuraflux.pyz gui-launch`. No Python runtime, model, or NVIDIA redistributable is bundled in the source/zipapp distribution.
 
 ## Supported scope and limitations
 
@@ -77,11 +111,11 @@ Dense Llama-style RoPE/RMSNorm/SwiGLU architecture, including validated MHA and 
 
 ```bash
 pip install numpy
-PYTHONPATH=backend python -m unittest inference_engine.test_standalone inference_engine.test_spm_tokenizer_contract inference_engine.test_gui
+PYTHONPATH=backend python -m unittest inference_engine.test_standalone inference_engine.test_spm_tokenizer_contract inference_engine.test_gui inference_engine.test_chat_contract inference_engine.test_desktop_hardening
 python scripts/build_neuraflux_standalone.py neuraflux.pyz
 ```
 
-Use the equivalent environment assignment on PowerShell. Tests use an invented tiny GGUF and do not download training data or model weights. On a machine with Chromium, run `node scripts/test_gui_browser.mjs /path/to/python /path/to/chromium` from the repository root for the optional real-browser acceptance (Node 24+, no extra JavaScript dependency). Release builds are immutable and fingerprinted in SOURCE_MANIFEST.json.
+Use the equivalent environment assignment on PowerShell. Tests use invented tiny GGUFs and do not download training data or model weights. For an existing authorised real model, `PYTHONPATH=backend python scripts/validate_native_real.py MODEL.gguf SHA256` runs a bounded native UI acceptance with at most two output tokens (add `--cpu-only` to explicitly limit it to CPU). On a machine with Chromium, run `node scripts/test_gui_browser.mjs /path/to/python /path/to/chromium` from the repository root for the optional real-browser acceptance (Node 24+, no extra JavaScript dependency). Release builds are immutable and fingerprinted in SOURCE_MANIFEST.json.
 
 ## NeuraVium and Neuraflux
 
@@ -89,4 +123,4 @@ Neuraflux is the execution runtime. NeuraVium is the separate adaptive orchestra
 
 ## License
 
-Apache License 2.0. Model weights and third-party runtimes remain subject to their own licenses. This repository does not redistribute those files.
+Apache License 2.0. Model weights and third-party runtimes remain subject to their own licenses. The source repository contains no model weights or third-party runtimes. The Windows setup downloads third-party runtimes directly from upstream; the Linux packages include CPython and NumPy with license notices. NVIDIA runtimes and model weights are not bundled.

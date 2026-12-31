@@ -97,7 +97,7 @@ class GuiTest(unittest.TestCase):
         out=subprocess.run([sys.executable,str(ROOT/"scripts/build_neuraflux_standalone.py"),str(artifact)],capture_output=True,text=True,timeout=20)
         self.assertEqual(out.returncode,0,out.stderr)
         with ZipFile(artifact) as zip:
-            for name in ("gui/index.html","gui/app.js","gui/style.css","desktop_launcher.py"):
+            for name in ("gui/index.html","gui/app.js","gui/style.css","gui/neuraflux-logo.png","gui/neuraflux-logo.svg","gui/neuraflux-logo.ico","gui/neuraflux-wordmark.svg","desktop_launcher.py","native_studio.py","auto_profile.py","conversation.py"):
                 self.assertIn("inference_engine/"+name,zip.namelist())
         self.start(entry=[sys.executable,str(artifact)])
         self.assertEqual(self.request("/gui/",token=None)[0],200)
@@ -120,47 +120,81 @@ class GuiTest(unittest.TestCase):
         self.assertEqual(self.request("/gui/status")[0],200)
 
     def test_desktop_widget_flow_if_display_available(self):
-        # Exercise the actual Tk widgets without displaying a window, or skip in headless CI.
+        # Actual native entry point, Tk widgets, CPU model and local HTTP API.
         try:
             import tkinter as tk
-            from tkinter import ttk
+            from .native_studio import NativeStudio
+            from .conversation import MODES,validate_history
+            from .desktop_launcher import local_api
             window=tk.Tk();window.withdraw()
         except Exception as exc:self.skipTest(f"Tk graphical display unavailable: {exc}")
-        opened=[];errors=[];finished=[]
-        def drive():
+        errors=[];completed=[];instances=[];history_path=Path(self.tmp.name)/"history.json";browser=[]
+        def construct(root):
+            ui=NativeStudio(root);instances.append(ui)
+            window.after(100,choose)
+            return ui
+        def fail(exc):
+            errors.append(exc)
+            if instances:instances[0].stop();instances[0].dispose()
+            else:window.destroy()
+        def choose():
             try:
-                frame=window.winfo_children()[0]
-                buttons={str(w.cget("text")):w for w in frame.winfo_children() if isinstance(w,ttk.Button)}
-                entries=[w for w in frame.winfo_children() if isinstance(w,ttk.Entry) and not isinstance(w,ttk.Combobox)]
-                model_button=[w for w in frame.winfo_children() if isinstance(w,ttk.Button) and w.cget("text")=="Browse…"][0]
-                model_button.invoke()
-                self.assertEqual(entries[0].get(),str(self.model))
-                entries[1].insert(0,self.sha)
-                entries[2].delete(0,"end");entries[2].insert(0,"16")
-                entries[3].delete(0,"end");entries[3].insert(0,"8")
-                buttons["Start local studio"].invoke()
-                def inspect():
-                    if opened:
-                        self.assertRegex(opened[0],r"^http://127\.0\.0\.1:\d+/gui/$")
-                        self.assertEqual(str(buttons["Copy access token"].cget("state")),"normal")
-                        self.assertEqual(str(buttons["Stop engine"].cget("state")),"normal")
-                        buttons["Stop engine"].invoke();finished.append(True);window.after(1000,window.destroy)
-                    elif not finished:window.after(150,inspect)
-                window.after(150,inspect)
-            except BaseException as exc:
-                errors.append(exc);cancel_window()
-        def cancel_window():
-            for frame in window.winfo_children():
-                for widget in frame.winfo_children():
-                    if isinstance(widget,ttk.Button) and widget.cget("text")=="Stop engine":widget.invoke()
-            window.after(1000,window.destroy)
+                ui=instances[0];self.assertFalse(ui.advanced_open);self.assertFalse(ui.manual.get());ui.select_button.invoke();window.after(100,wait_ready)
+            except BaseException as exc:fail(exc)
+        def wait_ready():
+            try:
+                ui=instances[0]
+                if ui.info is None:
+                    if not ui.preparing and not ui.loading:raise AssertionError(ui.notice.get())
+                    window.after(100,wait_ready);return
+                self.assertEqual(ui.info["model_sha256"],self.sha);self.assertEqual(ui.info["context"],32);self.assertEqual(ui.info["gpu_budget_mib"],0)
+                self.assertTrue(ui.endpoint.get().startswith("http://127.0.0.1:"));self.assertEqual(str(ui.send_button.cget("state")),"normal")
+                # Actual independent API client works, invalid bearer fails.
+                self.assertEqual(local_api(ui.port,ui.token,"/health")["status"],"ready")
+                with self.assertRaisesRegex(RuntimeError,"HTTP 401"):local_api(ui.port,"invalid","/health")
+                ui.mode.set(MODES[1]);ui.max_tokens.set("2");ui.prompt.insert("1.0","Hello");ui.send_button.invoke();window.after(100,wait_response)
+            except BaseException as exc:fail(exc)
+        def wait_response():
+            try:
+                ui=instances[0]
+                if ui.busy:window.after(100,wait_response);return
+                self.assertEqual(ui.turns[-1]["role"],"assistant",ui.notice.get());self.assertNotEqual(ui.metrics["count"].get(),"—");self.assertEqual(ui.metrics["gpu"].get(),"Unavailable")
+                self.assertIn("NEURAFLUX",ui.transcript.get("1.0","end"));self.assertEqual(len(browser),0)
+                ui.mode.set(MODES[2]);ui.max_tokens.set("2");ui.prompt.insert("1.0","[1,2]");ui.send_button.invoke();window.after(100,wait_tokens)
+            except BaseException as exc:fail(exc)
+        def wait_tokens():
+            try:
+                ui=instances[0]
+                if ui.busy:window.after(100,wait_tokens);return
+                self.assertEqual(ui.turns[-1]["role"],"assistant",ui.notice.get());response=local_api(ui.port,ui.token,"/v1/generate",{"tokens":[1,2],"max_new_tokens":2});self.assertEqual(json.loads(ui.turns[-1]["text"]),response["tokens"])
+                ui.save_button.invoke();raw=history_path.read_bytes();self.assertNotIn(ui.token.encode(),raw);self.assertEqual(len(validate_history(json.loads(raw))),4)
+                ui.new_button.invoke();self.assertEqual(ui.turns,[])
+                ui.open_button.invoke();self.assertEqual(len(ui.turns),4)
+                port,token=ui.port,ui.token;old_session,old_info=ui.session,ui.info
+                # Corrupt only synthetic fixture after admission: real guard failure must
+                # invalidate native readiness, stop engine and clear stale metrics.
+                with self.model.open("ab") as stream:stream.write(b"\0")
+                ui.mode.set(MODES[1]);ui.prompt.insert("1.0","Hello");ui.send_button.invoke()
+                def wait_fault():
+                    try:
+                        if ui.busy or ui.proc is not None:window.after(100,wait_fault);return
+                        self.assertFalse(engine_ready(port,token));self.assertEqual(ui.endpoint.get(),"Start a model to enable the local API")
+                        self.assertIn("Engine stopped",ui.notice.get());ui.events.put(("ready",old_session,port,old_info));ui.events.put(("result",old_session,response));window.after(200,check_idle)
+                    except BaseException as exc:fail(exc)
+                def check_idle():
+                    try:
+                        self.assertIsNone(ui.info);self.assertIsNone(ui.token);self.assertIsNone(ui.port);self.assertTrue(all(v.get()=="—" for v in ui.metrics.values()))
+                        completed.append(True);ui.dispose()
+                    except BaseException as exc:fail(exc)
+                window.after(100,wait_fault)
+            except BaseException as exc:fail(exc)
         def timeout():
-            if not finished:errors.append(RuntimeError("desktop launcher did not reach ready state"));cancel_window()
-        window.after(100,drive);window.after(15000,timeout)
-        with patch("tkinter.Tk",return_value=window),patch("tkinter.filedialog.askopenfilename",return_value=str(self.model)),patch("tkinter.messagebox.showerror",side_effect=lambda *a:errors.append(RuntimeError(str(a)))),patch("webbrowser.open_new_tab",side_effect=lambda url:opened.append(url) or True):
+            if not completed:fail(RuntimeError("native GUI acceptance timed out"))
+        window.after(20000,timeout)
+        with patch("tkinter.Tk",return_value=window),patch("inference_engine.native_studio.NativeStudio",side_effect=construct),patch("inference_engine.auto_profile.probe_gpu",return_value=(0,"CPU acceptance")),patch("tkinter.filedialog.askopenfilename",side_effect=[str(self.model),str(history_path)]),patch("tkinter.filedialog.asksaveasfilename",return_value=str(history_path)),patch("tkinter.messagebox.askyesno",return_value=True),patch("webbrowser.open_new_tab",side_effect=lambda url:browser.append(url) or True):
             from .desktop_launcher import main
             self.assertEqual(main(),0)
         if errors:raise errors[0]
-        self.assertTrue(finished)
+        self.assertTrue(completed)
 
 if __name__=="__main__":unittest.main()

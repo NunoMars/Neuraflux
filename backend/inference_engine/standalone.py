@@ -16,6 +16,8 @@ import os
 from pathlib import Path
 import re
 import stat
+import secrets
+import threading
 import sys
 import time
 
@@ -138,6 +140,10 @@ def validate_options(args):
         model_identity(args.nvrtc)
     elif args.cmd != "inspect" and args.nvrtc is not None:
         raise ValueError("--nvrtc requires a positive GPU budget")
+    if args.cmd != "inspect":
+        pins=(getattr(args,"nvrtc_sha256",None),getattr(args,"nvrtc_builtins_sha256",None))
+        if any(p is not None for p in pins) and (not args.gpu_mib or not all(isinstance(p,str) and re.fullmatch(r"[0-9a-f]{64}",p) for p in pins)):
+            raise ValueError("both NVRTC and builtins SHA-256 pins require a GPU budget")
 
 
 def placement_for(args, cfg, manifest):
@@ -262,6 +268,7 @@ class LocalEngine:
         self.identity = model_identity(args.model)
         self.engine = self.device = None
         self.tokenizer = None
+        self.chat_template = None
         started = time.monotonic()
         self.min_host_available = available_ram()
         if self.min_host_available < (args.ram_mib + args.reserve_ram_mib)*MIB + HOST_MARGIN:
@@ -289,6 +296,10 @@ class LocalEngine:
                 from .resident_adapter_cuda import ResidentAdapterCuda,ResidentAdapterGGUF
                 driver_cls,engine_cls=ResidentAdapterCuda,ResidentAdapterGGUF
             if args.gpu_mib:
+                pins=(getattr(args,"nvrtc_sha256",None),getattr(args,"nvrtc_builtins_sha256",None))
+                if any(p is not None for p in pins):
+                    from .nvrtc_pins import pinned_nvrtc
+                    self.stack.enter_context(pinned_nvrtc(args.nvrtc,pins))
                 self.device = self.stack.enter_context(driver_cls(args.nvrtc, max_bytes=args.gpu_mib*MIB,
                                                                   reserve_bytes=512*MIB))
                 if self.device.driver_admission()["payload_cap"] < args.gpu_mib*MIB:
@@ -318,12 +329,21 @@ class LocalEngine:
                 if actual != self.placement:
                     raise RuntimeError("actual hybrid placement disagrees with estimate")
             self.guard()
+            from .chat_contract import detect_template,encode_yi
+            self.chat_template=detect_template(args.model)
+            if self.chat_template:
+                try:encode_yi(self.text_tokenizer(),[{"role":"user","content":"test"}])
+                except ValueError:self.chat_template=None
+            self.loaded_at=int(time.time())
+            self.guard()
         except BaseException:
             self.stack.close()
             raise
         self.setup_s = time.monotonic() - started
 
     def guard(self, deadline=None):
+        canceled=getattr(self.args,"desktop_stop",None)
+        if canceled is not None and canceled.is_set():raise RequestDeadline("desktop engine stopping")
         available = available_ram()
         self.min_host_available = min(self.min_host_available, available)
         if available < self.args.reserve_ram_mib*MIB:
@@ -431,25 +451,40 @@ class LocalEngine:
                 "adapter_gpu_cap_bytes":(getattr(self.args,"adapter_gpu_mib",None) or 0)*MIB,
                 "adapter_gpu_scratch_bytes":getattr(engine,"adapter_scratch",0)}
 
-    def generate_text(self,payload):
-        if self.failed:raise RuntimeError("engine faulted; restart required")
-        if getattr(self.args,"lookup",False):raise ValueError("lookup currently supports token IDs only")
-        if not isinstance(payload,dict) or set(payload)!={"text","max_new_tokens"} or not isinstance(payload["text"],str) or not payload["text"]:
-            raise ValueError("plain nonempty text request required")
+    def text_tokenizer(self):
         self.guard()
         if self.tokenizer is None:
             from .spm_tokenizer import SpmTokenizer
             t=SpmTokenizer.from_gguf(self.args.model)
             if len(t.pieces)!=self.engine.cfg.vocab:raise ValueError("tokenizer vocabulary mismatch")
-            self.guard()
-            self.tokenizer=t
-        t=self.tokenizer
-        # The model's EOS terminates continuation; never parse chat/control markup.
+            self.guard();self.tokenizer=t
+        return self.tokenizer
+
+    def generate_text(self,payload):
+        if self.failed:raise RuntimeError("engine faulted; restart required")
+        if getattr(self.args,"lookup",False):raise ValueError("lookup currently supports token IDs only")
+        if not isinstance(payload,dict) or set(payload)!={"text","max_new_tokens"} or not isinstance(payload["text"],str) or not payload["text"]:
+            raise ValueError("plain nonempty text request required")
+        t=self.text_tokenizer()
         ids=t.encode(payload["text"])
         result=self.generate({"tokens":ids,"max_new_tokens":payload["max_new_tokens"]},stop_token=t.eos)
         result.update(mode="greedy_plain_text",text=t.decode(result["tokens"]),
             prompt_token_count=len(ids),stop_reason="eos" if result["tokens"][-1]==t.eos else "length")
         return result
+
+    def models(self):
+        return {"object":"list","data":[{"id":self.args.sha256,"object":"model","created":self.loaded_at,"owned_by":"local-neuraflux","chat_template":self.chat_template}]}
+
+    def chat_completions(self,payload):
+        from .chat_contract import YI_TEMPLATE_ID,validate_chat_request,neutralize_generated_markers
+        if self.failed:raise RuntimeError("engine faulted; restart required")
+        if self.chat_template!=YI_TEMPLATE_ID or getattr(self.args,"lookup",False):raise ValueError("model-specific chat template is not supported; use /v1/generate-text or token IDs")
+        t=self.text_tokenizer();ids,count=validate_chat_request(payload,self.args.sha256,self.engine.cfg.context,t)
+        result=self.generate({"tokens":ids,"max_new_tokens":count},stop_token=t.eos)
+        output,neutralized=neutralize_generated_markers(t.decode(result["tokens"]));result["neutralized_control_delimiters"]=neutralized;finish="stop" if result["tokens"][-1]==t.eos else "length"
+        return {"id":"chatcmpl-"+secrets.token_hex(12),"object":"chat.completion","created":int(time.time()),"model":self.args.sha256,
+                "choices":[{"index":0,"message":{"role":"assistant","content":output},"finish_reason":finish}],
+                "usage":{"prompt_tokens":len(ids),"completion_tokens":len(result["tokens"]),"total_tokens":len(ids)+len(result["tokens"])},"neuraflux":result}
 
     def close(self):
         self.stack.close()
@@ -465,11 +500,13 @@ class LocalServer(HTTPServer):
     allow_reuse_address = False
     request_queue_size = 1
 
-    def __init__(self, port, engine, token, *, gui=False):
+    def __init__(self, port, engine, token, *, gui=False, desktop_private=False):
         super().__init__(("127.0.0.1", port), Handler)
         self.engine = engine
         self.token = token.encode("ascii")
         self.gui = gui
+        self.desktop_private=desktop_private
+        self.private_nonces={}
 
     def get_request(self):
         sock, address = super().get_request()
@@ -494,6 +531,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Connection", "close")
+        if getattr(self,"private_nonce",None):
+            from .local_auth import RESPONSE_HEADER,response_proof
+            self.send_header(RESPONSE_HEADER,response_proof(self.server.token,self.private_nonce,status,data))
         self.end_headers()
         self.wfile.write(data)
         self.close_connection = True
@@ -511,10 +551,15 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(403, {"error": "local host required"})
             return False
         auth = self.headers.get_all("Authorization")
-        if len(auth or []) != 1 or not hmac.compare_digest(auth[0].encode("utf-8"), b"Bearer " + self.server.token):
-            self.reply(401, {"error": "authentication required"})
-            return False
-        return True
+        self.private_nonce=None;self.private_body=None
+        if len(auth or [])==1:
+            if hmac.compare_digest(auth[0].encode("utf-8"), b"Bearer " + self.server.token):return True
+            if self.server.desktop_private and origin is None:
+                from .local_auth import verify_request
+                proof=verify_request(self.server.token,self.command,self.path,auth[0],self.server.private_nonces)
+                if proof:
+                    self.private_nonce,self.private_body=proof;return True
+        self.reply(401,{"error":"authentication required"});return False
 
     def gui_asset(self, name, mime):
         if not self.local_host() or self.headers.get_all("Origin") not in (None, [f"http://127.0.0.1:{self.server.server_address[1]}"]):
@@ -552,7 +597,7 @@ class Handler(BaseHTTPRequestHandler):
                          "ram_budget_mib": args.ram_mib, "host_reserve_mib": args.reserve_ram_mib,
                          "gpu_budget_mib": args.gpu_mib, "host_available_mib": host_available,
                          "gpu_peak_payload_bytes": runtime.device.peak if runtime.device is not None else None,
-                         "deadline_s": args.deadline_s, "setup_s": runtime.setup_s,
+                         "deadline_s": args.deadline_s, "setup_s": runtime.setup_s, "chat_template": runtime.chat_template,
                          "text_enabled": not getattr(args, "lookup", False), "placement": runtime.placement})
 
     def do_GET(self):
@@ -570,18 +615,23 @@ class Handler(BaseHTTPRequestHandler):
                 return
         if not self.authenticated():
             return
+        if self.path == "/v1/models":
+            self.reply(503, {"status":"faulted"}) if self.server.engine.failed else self.reply(200,self.server.engine.models())
+            return
         if self.path != "/health":
             self.reply(404, {"error": "route not found"})
         elif self.server.engine.failed:
             self.reply(503, {"status": "faulted"})
         else:
+            try:self.server.engine.guard()
+            except (MemoryError,RuntimeError,OSError):self.reply(503,{"status":"faulted","error":"model or hardware guard failed"});return
             self.reply(200, {"status": "ready", "mode": "greedy_token_ids", "backend": self.server.engine.args.backend})
 
     def do_POST(self):
         gui = self.server.gui and self.path in ("/gui/generate", "/gui/generate-text")
         if not self.authenticated(gui=gui):
             return
-        if not gui and self.path not in ("/v1/generate","/v1/generate-text"):
+        if not gui and self.path not in ("/v1/generate","/v1/generate-text","/v1/chat/completions"):
             self.reply(404, {"error": "route not found"})
             return
         if self.headers.get_all("Content-Type") != ["application/json"] or self.headers.get("Transfer-Encoding") is not None:
@@ -599,13 +649,18 @@ class Handler(BaseHTTPRequestHandler):
             raw = self.rfile.read(size)
             if len(raw) != size:
                 raise ValueError("incomplete request body")
+            if self.private_body is not None:
+                from .local_auth import digest
+                if not hmac.compare_digest(self.private_body,digest(raw)):
+                    self.reply(401,{"error":"desktop request integrity failed"});return
             payload = parse_json(raw.decode("utf-8"))
-            result = (self.server.engine.generate_text(payload) if self.path in ("/v1/generate-text", "/gui/generate-text") else self.server.engine.generate(payload))
-        except (ValueError, UnicodeError, RecursionError, TimeoutError):
+            if self.path=="/v1/chat/completions":result=self.server.engine.chat_completions(payload)
+            else:result = (self.server.engine.generate_text(payload) if self.path in ("/v1/generate-text", "/gui/generate-text") else self.server.engine.generate(payload))
+        except (ValueError, UnicodeError, RecursionError, TimeoutError) as exc:
             if self.server.engine.failed:
                 self.reply(503, {"error": "generation failed; restart required"})
             else:
-                self.reply(400, {"error": "invalid generation request"})
+                self.reply(400, {"error": {"message":str(exc),"type":"invalid_request_error"}} if self.path=="/v1/chat/completions" and type(exc) is ValueError else {"error": "invalid generation request"})
         except RequestDeadline:
             self.reply(408, {"error": "generation deadline exceeded"})
         except MemoryError:
@@ -640,6 +695,8 @@ def parser():
             sub.add_argument("--adapter-ram-mib",type=int,help="adapter cap included in total RAM budget")
             sub.add_argument("--adapter-gpu-mib",type=int,help="required for bundle-graph adapter; included in total GPU cap")
             sub.add_argument("--nvrtc")
+            sub.add_argument("--nvrtc-sha256")
+            sub.add_argument("--nvrtc-builtins-sha256")
             sub.add_argument("--reserve-ram-mib", type=int, default=4096)
             sub.add_argument("--deadline-s", type=int, default=120)
             sub.add_argument("--batch-prefill", action="store_true")
@@ -652,6 +709,7 @@ def parser():
     source.add_argument("--text", help="ordinary raw text; supported Llama/SentencePiece vocabulary only")
     subs.choices["generate"].add_argument("--max-new-tokens", type=int, required=True)
     subs.choices["serve"].add_argument("--port", type=int, default=8765)
+    subs.choices["serve"].add_argument("--desktop-ready",action="store_true",help=argparse.SUPPRESS)
     subs.choices["serve"].add_argument("--gui", action="store_true", help="enable the local browser interface (same model and token; no external access)")
     return p
 
@@ -667,7 +725,9 @@ def main(argv=None):
             print(json.dumps(inspect_model(args), allow_nan=False))
             return 0
         if args.cmd == "serve":
-            bounded_int(args.port, "port", 1024, 65535)
+            if args.desktop_ready:
+                if args.port != 0:raise ValueError("desktop readiness requires child-owned ephemeral port")
+            else:bounded_int(args.port, "port", 1024, 65535)
             token = os.environ.get("NEURAFLUX_API_TOKEN", "")
             if not re.fullmatch(r"[A-Za-z0-9_-]{32,128}", token):
                 raise ValueError("NEURAFLUX_API_TOKEN must be 32-128 URL-safe characters")
@@ -677,14 +737,29 @@ def main(argv=None):
                 payload={"tokens":parse_json(args.tokens),"max_new_tokens":args.max_new_tokens}
             else:
                 payload={"text":args.text,"max_new_tokens":args.max_new_tokens}
+        holder={}
+        if args.cmd=="serve" and args.desktop_ready:
+            args.desktop_stop=threading.Event()
+            def monitor_parent():
+                try:sys.stdin.buffer.read(1)  # parent opens and holds this process-owned pipe
+                finally:
+                    args.desktop_stop.set()
+                    server=holder.get("server")
+                    if server is not None:server.shutdown()
+            threading.Thread(target=monitor_parent,daemon=True).start()
         with LocalEngine(args) as runtime:
             if args.cmd == "generate":
                 print(json.dumps(runtime.generate_text(payload) if args.text is not None else runtime.generate(payload), allow_nan=False))
             else:
-                with LocalServer(args.port, runtime, token, gui=args.gui) as server:
-                    print(f"Neuraflux ready on http://127.0.0.1:{args.port}", file=sys.stderr, flush=True)
+                with LocalServer(args.port, runtime, token, gui=args.gui, desktop_private=args.desktop_ready) as server:
+                    actual_port=server.server_address[1]
+                    if args.desktop_ready:
+                        holder["server"]=server
+                        if args.desktop_stop.is_set():return 0
+                    if args.desktop_ready:print(json.dumps({"event":"ready","pid":os.getpid(),"port":actual_port,"model_sha256":args.sha256}),flush=True)
+                    print(f"Neuraflux ready on http://127.0.0.1:{actual_port}", file=sys.stderr, flush=True)
                     if args.gui:
-                        print(f"Open http://127.0.0.1:{args.port}/gui/ in your browser. The token stays in the terminal environment.", file=sys.stderr, flush=True)
+                        print(f"Open http://127.0.0.1:{actual_port}/gui/ in your browser. The token stays in the terminal environment.", file=sys.stderr, flush=True)
                     server.serve_forever()
         return 0
     except KeyboardInterrupt:

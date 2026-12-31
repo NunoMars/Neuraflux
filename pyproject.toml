@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "neuraflux"
-version = "0.9.4"
+version = "0.9.5"
 description = "Experimental local GGUF execution engine across CPU, GPU, RAM and storage"
 readme = "README.md"
 requires-python = ">=3.15"
@@ -26,4 +26,4 @@ where = ["backend"]
 include = ["inference_engine*"]
 
 [tool.setuptools.package-data]
-inference_engine = ["gui/*.html", "gui/*.js", "gui/*.css"]
+inference_engine = ["gui/*.html", "gui/*.js", "gui/*.css", "gui/*.png", "gui/*.svg", "gui/*.ico"]

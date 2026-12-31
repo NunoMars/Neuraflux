@@ -1,0 +1,15 @@
+#!/bin/sh
+set -eu
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+export LD_LIBRARY_PATH="$here/runtime/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+unset PYTHONHOME PYTHONPATH VIRTUAL_ENV NEURAFLUX_API_TOKEN
+export PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+python="$here/runtime/bin/python3.15"
+if [ "${1-}" = "--smoke-test" ]; then
+    exec "$python" -I -B -c 'import numpy, tkinter; from inference_engine.native_studio import NativeStudio; r=tkinter.Tk(); r.withdraw(); app=NativeStudio(r); r.update_idletasks(); assert app.logo_image.width()==512; r.destroy(); print("NEURAFLUX_PACKAGED_OK")'
+fi
+if [ "$#" -ne 0 ]; then
+    printf '%s\n' "No launcher arguments are supported." >&2; exit 2
+fi
+cd "$here"
+exec "$python" -I -B -m inference_engine.desktop_launcher

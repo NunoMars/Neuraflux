@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" role="img" aria-labelledby="title">
+  <title id="title">Neuraflux — parallel paths converge into an N</title>
+  <defs><linearGradient id="flux" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#55D9FF"/><stop offset="1" stop-color="#9AF3AB"/></linearGradient></defs>
+  <rect x="16" y="16" width="480" height="480" rx="96" fill="#101D30"/>
+  <rect x="32" y="32" width="448" height="448" rx="80" fill="none" stroke="#30455F" stroke-width="4"/>
+  <path d="M142 360 V148 L370 360 V148" fill="none" stroke="url(#flux)" stroke-width="44" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M142 360 H87 M370 148 H425" fill="none" stroke="#63D7E1" stroke-width="14" stroke-linecap="round"/>
+  <circle cx="87" cy="360" r="13" fill="#55D9FF"/><circle cx="425" cy="148" r="13" fill="#9AF3AB"/>
+  <circle cx="142" cy="148" r="9" fill="#F2FEFF"/><circle cx="370" cy="360" r="9" fill="#F2FFF6"/>
+</svg>
