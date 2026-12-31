@@ -71,8 +71,10 @@ class Workspace:
             if not stat.S_ISDIR(info.st_mode):
                 raise ScopeError("Workspace must be a directory.")
         self.root = raw.resolve(strict=True)
-        if self.root != raw or self.root == Path.home().resolve():
-            raise ScopeError("Workspace aliases and home root are excluded.")
+        # Windows 8.3 paths may resolve to the long spelling without traversing
+        # any reparse point. All ancestors above were checked before resolving.
+        if self.root == Path.home().resolve() or self.root == Path(self.root.anchor):
+            raise ScopeError("Drive and home roots are excluded.")
 
     def _checked_file(self, relative):
         if not isinstance(relative, str):

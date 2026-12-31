@@ -25,7 +25,7 @@
   "backend/inference_engine/gui/neuraflux-logo.svg": "87672f7e9aa35bb96f1b181b02bde8da5db840e7419ff6ff72f4fedbe933bbfb",
   "backend/inference_engine/gui/neuraflux-wordmark.svg": "151cb864f7aa386497cc93ed617cf16a48c420bb33ac7fa810586872efdabee4",
   "backend/inference_engine/gui/style.css": "c92d6c3a4056b3b956eafbcd6780b6865a7ab88b08155fe5354bd2f862715205",
-  "backend/inference_engine/local_agent.py": "826551c96698f1d3a3e4aca99132e5bcca2f59c94e4c05fa50f19c33ebf3ac1c",
+  "backend/inference_engine/local_agent.py": "c24876ef4accc4cee4424949d4b080333b5c2d2f6cd8ad288d3c21c3e71887f1",
   "backend/inference_engine/local_agent_dialog.py": "602d6ec53702e67b01984fdec42f3286c7684a7995ecea22c94246c44863e099",
   "backend/inference_engine/local_auth.py": "461c9a0b1067276c32063e175402c8c04e35c1bee90ccd52194140288c55e9f1",
   "backend/inference_engine/native_half_cuda.py": "15c0887d00fee3dbe431c7559fcb1b888781db551977964f5726ffdaaf8ea4df",
