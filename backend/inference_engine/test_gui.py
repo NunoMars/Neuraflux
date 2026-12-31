@@ -168,6 +168,8 @@ class GuiTest(unittest.TestCase):
                 if ui.busy:window.after(100,wait_tokens);return
                 self.assertEqual(ui.turns[-1]["role"],"assistant",ui.notice.get());response=local_api(ui.port,ui.token,"/v1/generate",{"tokens":[1,2],"max_new_tokens":2});self.assertEqual(json.loads(ui.turns[-1]["text"]),response["tokens"])
                 ui.save_button.invoke();raw=history_path.read_bytes();self.assertNotIn(ui.token.encode(),raw);self.assertEqual(len(validate_history(json.loads(raw))),4)
+                from .exchange_journal import Journal
+                self.assertEqual(Journal(Path(self.tmp.name)/"desktop.sqlite3").turns(ui.history_id),ui.turns)
                 ui.new_button.invoke();self.assertEqual(ui.turns,[])
                 ui.open_button.invoke();self.assertEqual(len(ui.turns),4)
                 port,token=ui.port,ui.token;old_session,old_info=ui.session,ui.info
@@ -191,7 +193,7 @@ class GuiTest(unittest.TestCase):
         def timeout():
             if not completed:fail(RuntimeError("native GUI acceptance timed out"))
         window.after(20000,timeout)
-        with patch("tkinter.Tk",return_value=window),patch("inference_engine.native_studio.NativeStudio",side_effect=construct),patch("inference_engine.auto_profile.probe_gpu",return_value=(0,"CPU acceptance")),patch("tkinter.filedialog.askopenfilename",side_effect=[str(self.model),str(history_path)]),patch("tkinter.filedialog.asksaveasfilename",return_value=str(history_path)),patch("tkinter.messagebox.askyesno",return_value=True),patch("webbrowser.open_new_tab",side_effect=lambda url:browser.append(url) or True):
+        with patch.dict(os.environ,{"NEURAFLUX_NO_HISTORY":"0","NEURAFLUX_DESKTOP_HISTORY_DB":str(Path(self.tmp.name)/"desktop.sqlite3"),"NEURAFLUX_REDIS_URL":""}),patch("tkinter.Tk",return_value=window),patch("inference_engine.native_studio.NativeStudio",side_effect=construct),patch("inference_engine.auto_profile.probe_gpu",return_value=(0,"CPU acceptance")),patch("tkinter.filedialog.askopenfilename",side_effect=[str(self.model),str(history_path)]),patch("tkinter.filedialog.asksaveasfilename",return_value=str(history_path)),patch("tkinter.messagebox.askyesno",return_value=True),patch("webbrowser.open_new_tab",side_effect=lambda url:browser.append(url) or True):
             from .desktop_launcher import main
             self.assertEqual(main(),0)
         if errors:raise errors[0]

@@ -59,7 +59,7 @@ def parse_ready(line,pid,sha):
 
 def local_api(port, token, path, payload=None, *, timeout=10, private=False):
     """Direct loopback only; ignores system proxies and never follows redirects."""
-    if path not in ("/health","/gui/status","/v1/generate","/v1/generate-text","/v1/models","/v1/chat/completions"):
+    if path not in ("/health","/gui/status","/v1/generate","/v1/generate-text","/v1/models","/v1/chat/completions","/v1/history"):
         raise ValueError("unsupported local API route")
     headers={"Authorization":f"Bearer {token}"}
     body=None
