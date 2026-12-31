@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import secrets
 import sys
 import time
 
@@ -262,6 +263,7 @@ class LocalEngine:
         self.identity = model_identity(args.model)
         self.engine = self.device = None
         self.tokenizer = None
+        self.chat_template = None
         started = time.monotonic()
         self.min_host_available = available_ram()
         if self.min_host_available < (args.ram_mib + args.reserve_ram_mib)*MIB + HOST_MARGIN:
@@ -317,6 +319,13 @@ class LocalEngine:
                     actual["batch_scratch_bytes"]=self.engine.batch_scratch_bytes
                 if actual != self.placement:
                     raise RuntimeError("actual hybrid placement disagrees with estimate")
+            self.guard()
+            from .chat_contract import detect_template,encode_yi
+            self.chat_template=detect_template(args.model)
+            if self.chat_template:
+                try:encode_yi(self.text_tokenizer(),[{"role":"user","content":"test"}])
+                except ValueError:self.chat_template=None
+            self.loaded_at=int(time.time())
             self.guard()
         except BaseException:
             self.stack.close()
@@ -431,25 +440,40 @@ class LocalEngine:
                 "adapter_gpu_cap_bytes":(getattr(self.args,"adapter_gpu_mib",None) or 0)*MIB,
                 "adapter_gpu_scratch_bytes":getattr(engine,"adapter_scratch",0)}
 
-    def generate_text(self,payload):
-        if self.failed:raise RuntimeError("engine faulted; restart required")
-        if getattr(self.args,"lookup",False):raise ValueError("lookup currently supports token IDs only")
-        if not isinstance(payload,dict) or set(payload)!={"text","max_new_tokens"} or not isinstance(payload["text"],str) or not payload["text"]:
-            raise ValueError("plain nonempty text request required")
+    def text_tokenizer(self):
         self.guard()
         if self.tokenizer is None:
             from .spm_tokenizer import SpmTokenizer
             t=SpmTokenizer.from_gguf(self.args.model)
             if len(t.pieces)!=self.engine.cfg.vocab:raise ValueError("tokenizer vocabulary mismatch")
-            self.guard()
-            self.tokenizer=t
-        t=self.tokenizer
-        # The model's EOS terminates continuation; never parse chat/control markup.
+            self.guard();self.tokenizer=t
+        return self.tokenizer
+
+    def generate_text(self,payload):
+        if self.failed:raise RuntimeError("engine faulted; restart required")
+        if getattr(self.args,"lookup",False):raise ValueError("lookup currently supports token IDs only")
+        if not isinstance(payload,dict) or set(payload)!={"text","max_new_tokens"} or not isinstance(payload["text"],str) or not payload["text"]:
+            raise ValueError("plain nonempty text request required")
+        t=self.text_tokenizer()
         ids=t.encode(payload["text"])
         result=self.generate({"tokens":ids,"max_new_tokens":payload["max_new_tokens"]},stop_token=t.eos)
         result.update(mode="greedy_plain_text",text=t.decode(result["tokens"]),
             prompt_token_count=len(ids),stop_reason="eos" if result["tokens"][-1]==t.eos else "length")
         return result
+
+    def models(self):
+        return {"object":"list","data":[{"id":self.args.sha256,"object":"model","created":self.loaded_at,"owned_by":"local-neuraflux","chat_template":self.chat_template}]}
+
+    def chat_completions(self,payload):
+        from .chat_contract import YI_TEMPLATE_ID,validate_chat_request
+        if self.failed:raise RuntimeError("engine faulted; restart required")
+        if self.chat_template!=YI_TEMPLATE_ID or getattr(self.args,"lookup",False):raise ValueError("model-specific chat template is not supported; use /v1/generate-text or token IDs")
+        t=self.text_tokenizer();ids,count=validate_chat_request(payload,self.args.sha256,self.engine.cfg.context,t)
+        result=self.generate({"tokens":ids,"max_new_tokens":count},stop_token=t.eos)
+        output=t.decode(result["tokens"]);finish="stop" if result["tokens"][-1]==t.eos else "length"
+        return {"id":"chatcmpl-"+secrets.token_hex(12),"object":"chat.completion","created":int(time.time()),"model":self.args.sha256,
+                "choices":[{"index":0,"message":{"role":"assistant","content":output},"finish_reason":finish}],
+                "usage":{"prompt_tokens":len(ids),"completion_tokens":len(result["tokens"]),"total_tokens":len(ids)+len(result["tokens"])},"neuraflux":result}
 
     def close(self):
         self.stack.close()
@@ -552,7 +576,7 @@ class Handler(BaseHTTPRequestHandler):
                          "ram_budget_mib": args.ram_mib, "host_reserve_mib": args.reserve_ram_mib,
                          "gpu_budget_mib": args.gpu_mib, "host_available_mib": host_available,
                          "gpu_peak_payload_bytes": runtime.device.peak if runtime.device is not None else None,
-                         "deadline_s": args.deadline_s, "setup_s": runtime.setup_s,
+                         "deadline_s": args.deadline_s, "setup_s": runtime.setup_s, "chat_template": runtime.chat_template,
                          "text_enabled": not getattr(args, "lookup", False), "placement": runtime.placement})
 
     def do_GET(self):
@@ -570,6 +594,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
         if not self.authenticated():
             return
+        if self.path == "/v1/models":
+            self.reply(503, {"status":"faulted"}) if self.server.engine.failed else self.reply(200,self.server.engine.models())
+            return
         if self.path != "/health":
             self.reply(404, {"error": "route not found"})
         elif self.server.engine.failed:
@@ -581,7 +608,7 @@ class Handler(BaseHTTPRequestHandler):
         gui = self.server.gui and self.path in ("/gui/generate", "/gui/generate-text")
         if not self.authenticated(gui=gui):
             return
-        if not gui and self.path not in ("/v1/generate","/v1/generate-text"):
+        if not gui and self.path not in ("/v1/generate","/v1/generate-text","/v1/chat/completions"):
             self.reply(404, {"error": "route not found"})
             return
         if self.headers.get_all("Content-Type") != ["application/json"] or self.headers.get("Transfer-Encoding") is not None:
@@ -600,12 +627,13 @@ class Handler(BaseHTTPRequestHandler):
             if len(raw) != size:
                 raise ValueError("incomplete request body")
             payload = parse_json(raw.decode("utf-8"))
-            result = (self.server.engine.generate_text(payload) if self.path in ("/v1/generate-text", "/gui/generate-text") else self.server.engine.generate(payload))
-        except (ValueError, UnicodeError, RecursionError, TimeoutError):
+            if self.path=="/v1/chat/completions":result=self.server.engine.chat_completions(payload)
+            else:result = (self.server.engine.generate_text(payload) if self.path in ("/v1/generate-text", "/gui/generate-text") else self.server.engine.generate(payload))
+        except (ValueError, UnicodeError, RecursionError, TimeoutError) as exc:
             if self.server.engine.failed:
                 self.reply(503, {"error": "generation failed; restart required"})
             else:
-                self.reply(400, {"error": "invalid generation request"})
+                self.reply(400, {"error": {"message":str(exc),"type":"invalid_request_error"}} if self.path=="/v1/chat/completions" and type(exc) is ValueError else {"error": "invalid generation request"})
         except RequestDeadline:
             self.reply(408, {"error": "generation deadline exceeded"})
         except MemoryError:

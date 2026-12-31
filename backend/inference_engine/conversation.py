@@ -1,0 +1,51 @@
+"""Bounded local transcript and explicit generic text context (not a model template)."""
+import json,re
+from .spm_tokenizer import MAX_INPUT_BYTES
+from .standalone import MAX_BODY,MAX_OUTPUT
+
+MODES=("Conversation · auto template","Plain text continuation","Token IDs (JSON)")
+HISTORY_LIMIT=200
+HISTORY_BYTES=2*1024*1024
+
+
+def format_metric(value):
+    if type(value) not in (int,float) or value<0:return "Unavailable"
+    if 0<value<.01:return "<0.01"
+    return f"{value:,.2f}".rstrip("0").rstrip(".") if isinstance(value,float) else str(value)
+
+
+def make_payload(prompt,mode,turns,model_sha,max_tokens,context,vocab,chat_template=None):
+    if not isinstance(prompt,str) or not prompt.strip():raise ValueError("Enter a prompt first.")
+    if type(max_tokens) is not int or not 1<=max_tokens<=min(MAX_OUTPUT,context):raise ValueError("Output limit must fit the loaded context (1–128 tokens).")
+    if mode==MODES[2]:
+        ids=json.loads(prompt)
+        if not isinstance(ids,list) or not ids or any(type(v) is not int or not 0<=v<vocab for v in ids) or len(ids)+max_tokens-1>context:raise ValueError("Invalid token IDs or prompt + output exceeds context.")
+        payload={"tokens":ids,"max_new_tokens":max_tokens};route="/v1/generate"
+    else:
+        text=prompt
+        if mode==MODES[0]:
+            paired=[]
+            for i in range(len(turns)-1):
+                user,answer=turns[i],turns[i+1]
+                if user["role"]=="user" and answer["role"]=="assistant" and user["mode"]!=MODES[2] and answer["mode"]!=MODES[2] and user["model_sha256"]==answer["model_sha256"]==model_sha:
+                    paired.extend(({"role":"user","content":user["text"]},{"role":"assistant","content":answer["text"]}))
+            if chat_template=="yi-chatml-v1":
+                payload={"model":model_sha,"messages":[*paired,{"role":"user","content":prompt}],"max_tokens":max_tokens,"stream":False};route="/v1/chat/completions"
+            else:
+                text="\n".join([*(m["role"].title()+": "+m["content"] for m in paired),"User: "+prompt,"Assistant:"])
+        if mode!=MODES[0] or chat_template!="yi-chatml-v1":
+            if len(text.encode("utf-8"))>MAX_INPUT_BYTES:raise ValueError("Text history exceeds input limit. Start a new conversation or use plain text mode.")
+            payload={"text":text,"max_new_tokens":max_tokens};route="/v1/generate-text"
+    if len(json.dumps(payload,ensure_ascii=False).encode("utf-8"))>MAX_BODY:raise ValueError("Request exceeds the local API body limit.")
+    return route,payload
+
+
+def validate_history(document):
+    if not isinstance(document,dict) or set(document)!={"format","turns"} or document["format"]!="neuraflux-desktop-history-v1":raise ValueError("Unsupported transcript format.")
+    turns=document["turns"]
+    if not isinstance(turns,list) or len(turns)>HISTORY_LIMIT:raise ValueError("Too many transcript entries.")
+    for turn in turns:
+        if not isinstance(turn,dict) or set(turn)!={"role","text","mode","model_sha256"}:raise ValueError("Malformed transcript entry.")
+        if turn["role"] not in ("user","assistant","error") or turn["mode"] not in MODES or type(turn["text"]) is not str or len(turn["text"].encode("utf-8"))>MAX_BODY or not isinstance(turn["model_sha256"],str) or not re.fullmatch(r"[0-9a-f]{64}",turn["model_sha256"]):raise ValueError("Invalid transcript entry.")
+    return turns
+

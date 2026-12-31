@@ -27,9 +27,10 @@ BACKEND = Path(__file__).resolve().parents[1]
 ROOT = BACKEND.parent
 
 
-def make_gguf(path, *, text_vocab=False, config=None, quant_kind="q8_0"):
+def make_gguf(path, *, text_vocab=False, config=None, quant_kind="q8_0", yi_chat=False):
     """Independent serializer for a tiny original model, GGUF v3/Q8_0 and FP32."""
-    cfg = config or Config(288 if text_vocab else 64, 32, 1, 4, 2, 64, 32)
+    if yi_chat:text_vocab=True
+    cfg = config or Config(290 if yi_chat else (288 if text_vocab else 64), 32, 1, 4, 2, 64, 128 if yi_chat else 32)
     rng = np.random.default_rng(42)
     names = mapping(cfg)
 
@@ -59,13 +60,21 @@ def make_gguf(path, *, text_vocab=False, config=None, quant_kind="q8_0"):
         pieces+=normal
         types=[2,3,3]+[6]*256+[1]*len(normal)
         scores=[0.0]*259+[float(i+1) for i in range(len(normal))]
+        if yi_chat:
+            pieces[6:6]=["<|im_start|>","<|im_end|>"];types[6:6]=[1,1];scores[6:6]=[0.0,0.0]
         assert len(pieces)==cfg.vocab
         md["tokenizer.ggml.model"]=(8,s("llama"))
         md["tokenizer.ggml.tokens"]=(9,n("I",8)+n("Q",cfg.vocab)+b"".join(s(v) for v in pieces))
         md["tokenizer.ggml.scores"]=(9,n("I",6)+n("Q",cfg.vocab)+b"".join(n("f",v) for v in scores))
         md["tokenizer.ggml.token_type"]=(9,n("I",5)+n("Q",cfg.vocab)+b"".join(n("i",v) for v in types))
-        for name,value in (("bos_token_id",1),("eos_token_id",2),("unknown_token_id",0)):
+        for name,value in (("bos_token_id",1),("eos_token_id",7 if yi_chat else 2),("unknown_token_id",0)):
             md["tokenizer.ggml."+name]=(4,n("I",value))
+        if yi_chat:
+            from .test_chat_contract import YI_TEMPLATE_FIXTURE
+            md["tokenizer.chat_template"]=(8,s(YI_TEMPLATE_FIXTURE))
+            md["tokenizer.ggml.add_bos_token"]=(7,n("?",False))
+            md["tokenizer.ggml.add_eos_token"]=(7,n("?",False))
+            md["tokenizer.ggml.add_space_prefix"]=(7,n("?",True))
     shapes = cfg.shapes()
     header = b"GGUF" + n("I", 3) + n("Q", len(shapes)) + n("Q", len(md))
     header += b"".join(s(k) + n("I", t) + v for k, (t, v) in md.items())

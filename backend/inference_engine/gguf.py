@@ -18,7 +18,7 @@ TOKENIZER_FIELDS=frozenset(('tokenizer.ggml.model','tokenizer.ggml.pre','tokeniz
     'tokenizer.ggml.unknown_token_id','tokenizer.ggml.add_bos_token','tokenizer.ggml.add_eos_token',
     'tokenizer.ggml.add_space_prefix','tokenizer.ggml.remove_extra_whitespaces'))
 
-def parse(path,*,include_tokenizer=False):
+def parse(path,*,include_tokenizer=False,include_chat_template=False):
     path=Path(path);size=path.stat().st_size
     with path.open("rb") as f:
         def read(n):
@@ -62,7 +62,8 @@ def parse(path,*,include_tokenizer=False):
             k,t=st(),num("I")
             if k in metadata:raise ValueError("duplicate metadata")
             retain=include_tokenizer and k in TOKENIZER_FIELDS
-            v=value(t,ret=retain or not k.startswith("tokenizer."),retain_array=retain)
+            template=include_chat_template and k=="tokenizer.chat_template" and t==8
+            v=value(t,ret=retain or template or not k.startswith("tokenizer."),retain_array=retain)
             metadata[k]=v
         tensors={}
         for _ in range(nt):
