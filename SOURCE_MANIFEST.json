@@ -10,7 +10,7 @@
   "backend/inference_engine/auto_profile.py": "c9c98a740e53d5571831d6d1029393351516987684138919a0f16bc4316ca855",
   "backend/inference_engine/bundle_graph_cuda.py": "bbcf11e7f78c6d935b992fd7038f92b62111b28ba2102365f6f1bab0cbf17e08",
   "backend/inference_engine/chat_contract.py": "9e1deb87268078c60f2985faade6628f767670529d03d2d730a7c6e3e1f30557",
-  "backend/inference_engine/conversation.py": "85170d11a3d13c180698b37412391a1c94be320bbc52f1935dd60de17bfaf9c4",
+  "backend/inference_engine/conversation.py": "a0db2e761c6e414bf0323a81ba212f1a17bf4a1560242eeb8c93e9dfc5a66b20",
   "backend/inference_engine/cuda.py": "43dd8d534d6cc7f4056d9e29977700200428b472846ddb9428f71638566b9c7b",
   "backend/inference_engine/desktop_launcher.py": "8af49248251058e621bf83cb5cce7552974461a299c9a826dc07107b897cf3a7",
   "backend/inference_engine/gguf.py": "1e4e4e93aa999dfca6ee51650214839dbaf1b681ae2c29b1493cb8acf5b91208",

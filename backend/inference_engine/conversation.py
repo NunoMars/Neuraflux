@@ -48,4 +48,3 @@ def validate_history(document):
         if not isinstance(turn,dict) or set(turn)!={"role","text","mode","model_sha256"}:raise ValueError("Malformed transcript entry.")
         if turn["role"] not in ("user","assistant","error") or turn["mode"] not in MODES or type(turn["text"]) is not str or len(turn["text"].encode("utf-8"))>MAX_BODY or not isinstance(turn["model_sha256"],str) or not re.fullmatch(r"[0-9a-f]{64}",turn["model_sha256"]):raise ValueError("Invalid transcript entry.")
     return turns
-
