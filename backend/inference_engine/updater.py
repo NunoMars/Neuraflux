@@ -101,11 +101,20 @@ def check_update(*,current=__version__,suffix=None,opener=_open):
     return choose_release(json.loads(_bounded(API,MAX_METADATA,opener)),current,suffix or platform_suffix())
 
 
-def verify_file(path,update):
+def local_path(path):
     path=Path(path).absolute()
+    if path.anchor.startswith("\\") or ".." in path.parts:raise ValueError("update path is not a local absolute path")
+    for item in (path,*path.parents):
+        info=item.lstat()
+        if stat.S_ISLNK(info.st_mode) or getattr(info,"st_file_attributes",0)&0x400:
+            raise ValueError("update path has a link or reparse point")
+    return path.resolve(strict=True)   # normalizes Windows 8.3 aliases without accepting links
+
+
+def verify_file(path,update):
+    path=local_path(path)
     info=path.lstat()
-    if (path.is_symlink() or getattr(info,"st_file_attributes",0)&0x400 or not stat.S_ISREG(info.st_mode)
-            or path.resolve(strict=True)!=path or path.name!=update.name or info.st_size!=update.size):
+    if not stat.S_ISREG(info.st_mode) or path.name!=update.name or info.st_size!=update.size:
         raise ValueError('update file identity or length differs')
     with path.open('rb') as f:h=hashlib.file_digest(f,'sha256').hexdigest()
     if h!=update.sha256:raise ValueError('update SHA-256 mismatch')
@@ -133,7 +142,7 @@ def download_update(update,directory,*,opener=_open):
     side=_bounded(update.checksum_url,512,opener).decode('ascii').strip()
     if not re.fullmatch(re.escape(update.sha256)+r'\s+\*?'+re.escape(update.name),side):raise ValueError('published checksum differs from release digest')
     root=Path(directory).expanduser().absolute();root.mkdir(mode=0o700,parents=True,exist_ok=True)
-    if root.is_symlink() or root.resolve(strict=True)!=root or getattr(root.lstat(),'st_file_attributes',0)&0x400:raise ValueError('update directory is a link')
+    root=local_path(root)
     target=root/update.name
     if target.exists() or target.is_symlink():return verify_file(target,update)
     fd,tmp=tempfile.mkstemp(prefix='.neuraflux-update-',suffix='.part',dir=root);tmp=Path(tmp);started=time.monotonic();h=hashlib.sha256();n=0

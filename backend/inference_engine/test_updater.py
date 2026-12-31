@@ -55,7 +55,7 @@ class UpdaterTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             p=Path(td)/NAME;p.write_bytes(ASSET)
             with patch("inference_engine.updater.os.startfile") as launch:
-                open_verified_installer(p,u);launch.assert_called_once_with(str(p.absolute()),"open")
+                open_verified_installer(p,u);launch.assert_called_once_with(str(p.resolve()),"open")
                 p.write_bytes(b"x"*len(ASSET))
                 with self.assertRaises(ValueError):open_verified_installer(p,u)
                 self.assertEqual(launch.call_count,1)
