@@ -31,7 +31,7 @@ Research on a laptop with an RTX 2050 (4 GiB VRAM), Intel i5-11400H and 24 GiB a
 | Mistral 7B Q8 | Loaded and served across GPU, RAM and disk. |
 | TinyLlama Q4 | Local GPU inference and controlled exact-output experiments. |
 
-On the same laptop, Native Studio 0.9.5 also completed a short real two-token TinyLlama Q4 test through the desktop GUI on the GPU: 571.16 MiB tracked GPU payload and 15.95 tokens/s for that request, with a pinned compatible NVRTC runtime. This is not a representative benchmark.
+On the same laptop, Native Studio 0.9.5 also completed a short real two-token TinyLlama Q4 test through the desktop GUI on the GPU: 571.16 MiB tracked GPU payload and 10.88 tokens/s for the hardened request, with a pinned compatible NVRTC runtime. This is not a representative benchmark.
 
 The companion NeuraVium research integration has separately demonstrated real LoRA optimization on 3B, 7B, 13B and 34B models, including full backward traversals. These are bounded technical pilots, not an assertion of training quality on every workload or general superiority over llama.cpp. This first public preview is the inference runtime; the experimental training integration is not bundled yet.
 
