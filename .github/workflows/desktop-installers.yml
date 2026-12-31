@@ -1,0 +1,90 @@
+name: Build desktop installers
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "scripts/packaging/**"
+      - "backend/inference_engine/**"
+      - "pyproject.toml"
+      - ".github/workflows/desktop-installers.yml"
+permissions:
+  contents: read
+jobs:
+  packages:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            name: windows-x64
+          - os: ubuntu-24.04
+            name: ubuntu24.04-amd64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      OPENBLAS_NUM_THREADS: "1"
+      OMP_NUM_THREADS: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.15.3"
+      - run: python -m pip install numpy==2.6.0
+      - name: Verify source hashes
+        run: python -c "import json, hashlib, pathlib; m=json.loads(pathlib.Path('SOURCE_MANIFEST.json').read_bytes()); assert all(hashlib.sha256(pathlib.Path(p).read_bytes()).hexdigest()==h for p,h in m.items())"
+      - name: Build Windows offline desktop setup
+        if: runner.os == 'Windows'
+        run: python scripts/packaging/build_desktop_packages.py --output dist/desktop
+      - name: Test Windows setup, bundled runtime and uninstaller
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $setup=(Get-ChildItem 'dist/desktop/*Setup.exe').FullName
+          $dest=Join-Path $env:RUNNER_TEMP 'Neuraflux setup smoke'
+          if(Test-Path -LiteralPath $dest){throw 'Unexpected existing test directory'}
+          $p=Start-Process -FilePath $setup -ArgumentList @('--test-install', ('"'+$dest+'"'),'--quiet') -WindowStyle Hidden -Wait -PassThru
+          if($p.ExitCode -ne 0){throw 'Installer failed'}
+          $p=Start-Process -FilePath (Join-Path $dest 'Neuraflux.exe') -ArgumentList '--smoke-test' -WindowStyle Hidden -Wait -PassThru
+          if($p.ExitCode -ne 0){throw 'Bundled native app failed'}
+          & (Join-Path $dest 'runtime/python.exe') -I -B -c "import sys, numpy, tkinter; assert sys.version_info[:3]==(3,15,3) and numpy.__version__=='2.6.0'; print(sys.base_prefix,tkinter.TkVersion)"
+          if($LASTEXITCODE -ne 0){throw 'Bundled interpreter failed'}
+          Set-Content -LiteralPath (Join-Path $dest 'preserve.txt') -Value 'not installed by Setup'
+          Start-Process -FilePath (Join-Path $dest 'Uninstall.exe') -ArgumentList '--quiet' -WindowStyle Hidden -Wait
+          for($i=0;$i -lt 120 -and (Test-Path -LiteralPath (Join-Path $dest '.neuraflux-install-v1'));$i++){Start-Sleep -Milliseconds 250}
+          if(Test-Path -LiteralPath (Join-Path $dest '.neuraflux-install-v1')){throw 'Uninstall did not finish'}
+          if(!(Test-Path -LiteralPath (Join-Path $dest 'preserve.txt'))){throw 'User file removed'}
+          if(Test-Path -LiteralPath (Join-Path $dest 'Neuraflux.exe')){throw 'App not uninstalled'}
+      - name: Install Linux GUI test dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y xvfb xauth tk
+      - name: Build Linux packages
+        if: runner.os == 'Linux'
+        run: |
+          for script in scripts/packaging/neuraflux-launch scripts/packaging/install-neuraflux.sh scripts/packaging/uninstall-neuraflux.sh; do bash -n "$script"; done
+          xvfb-run -a python scripts/packaging/build_desktop_packages.py --output dist/desktop
+      - name: Test Linux portable installed app and Debian package
+        if: runner.os == 'Linux'
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/neuraflux-extract"
+          tar -xzf dist/desktop/*.tar.gz -C "$RUNNER_TEMP/neuraflux-extract"
+          bundle=$(find "$RUNNER_TEMP/neuraflux-extract" -mindepth 1 -maxdepth 1 -type d)
+          dest="$RUNNER_TEMP/Neuraflux setup smoke"
+          "$bundle/install-neuraflux.sh" --quiet --test-directory "$dest"
+          xvfb-run -a "$dest/neuraflux-launch" --smoke-test
+          printf 'User data\n' > "$dest/preserve.txt"
+          "$dest/uninstall-neuraflux.sh" --quiet
+          test -f "$dest/preserve.txt" && test ! -f "$dest/.neuraflux-install-v1" && test ! -f "$dest/neuraflux-launch"
+          sudo apt-get install -y "$(realpath dist/desktop/*.deb)"
+          pkg=$(dpkg-deb --field dist/desktop/*.deb Package)
+          xvfb-run -a "/opt/$pkg/neuraflux-launch" --smoke-test
+          sudo apt-get remove -y "$pkg"
+          test ! -f "/opt/$pkg/neuraflux-launch"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: neuraflux-desktop-${{ matrix.name }}
+          path: dist/desktop/*
+          if-no-files-found: error
+          retention-days: 7
