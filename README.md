@@ -149,4 +149,4 @@ Apache License 2.0. Model weights and third-party runtimes remain subject to the
 
 **Local Studio conversations:** the left sidebar lists saved chats and projects. Create, rename, move or select a conversation without changing the model; a new conversation starts a new context. SQLite keeps metadata and transcripts locally; Redis remains an optional exchange cache, not the source of truth.
 
-**Pinned direct I/O (experimental):** explicit Windows hybrid GPU option `--pinned-io` with `--direct --prefetch --stream-gpu`, without adapters or fused Q8 batch. Two aligned buffers fit within the declared RAM plan; pinning is capped at 1 GiB and fails closed. It is not enabled automatically.
+**Pinned direct I/O (experimental):** explicit Windows hybrid GPU option `--pinned-io` with `--direct --prefetch --stream-gpu`, without adapters or fused Q8 batch. Two aligned buffers fit within the declared RAM plan; pinning is capped at 1 GiB and fails closed. Local Studio may try this path for Windows models at least 16 GiB with pinned NVIDIA libraries and automatic SSD placement. If registration cannot safely complete, it uses copied buffers with honest telemetry.
