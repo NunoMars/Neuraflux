@@ -24,7 +24,7 @@ import time
 
 from .gguf import parse
 from .gguf_direct import GGUFEngine, describe
-from .packed import ALIGN
+from .packed import ALIGN, align
 from .quant import quant_plan
 
 
@@ -115,12 +115,20 @@ def validate_options(args):
         raise ValueError("native uncached reads are currently Windows-only")
     adapter_fields=(getattr(args,"adapter_dir",None),getattr(args,"adapter_sha",None),getattr(args,"adapter_ram_mib",None))
     adapter_gpu=getattr(args,"adapter_gpu_mib",None)
+    if getattr(args,"pinned_io",False) or getattr(args,"prefer_pinned_io",False):
+        if getattr(args,"pinned_io",False) and getattr(args,"prefer_pinned_io",False):raise ValueError("choose one pinned IO policy")
+        if (args.backend!="hybrid" or not args.gpu_mib or not (args.direct and args.prefetch and args.stream_gpu)
+                or getattr(args,"q8_batch",False) or getattr(args,"borrow_disk",False)
+                or any(v is not None for v in adapter_fields)):
+            raise ValueError("pinned IO requires hybrid direct prefetch GPU streaming without Q8 batch or adapters")
     if getattr(args,"borrow_disk",False):
         if not (getattr(args,"q8_batch",False) and args.direct and args.prefetch and args.stream_gpu):
             raise ValueError("borrow-disk requires hybrid Q8 batch with direct prefetch GPU streaming")
     if getattr(args,"q8_batch",False):
         if args.backend!="hybrid" or not args.gpu_mib or not args.batch_prefill or any(v is not None for v in adapter_fields):
             raise ValueError("Q8 batch requires hybrid GPU batch-prefill without adapter")
+    if getattr(args,"prefix_cache",False) and (args.backend!="hybrid" or not args.batch_prefill or getattr(args,"lookup",False)):
+        raise ValueError("prefix cache requires ordinary hybrid batch-prefill")
     if getattr(args,"lookup",False):
         if args.backend!="hybrid" or not args.batch_prefill or any(v is not None for v in adapter_fields) or getattr(args,"text",None) is not None:
             raise ValueError("lookup requires hybrid batch-prefill, token IDs, no adapter")
@@ -173,6 +181,7 @@ def placement_for(args, cfg, manifest):
     staging = max(r["bytes"] for key, r in specs.items()
                   if len(r["shape"]) == 2 and key != "embed") if args.stream_gpu else 0
     extra = (max_weight + 2*ALIGN + (max_weight if args.prefetch else 0)) if args.direct else 0
+    if getattr(args,"pinned_io",False) or getattr(args,"prefer_pinned_io",False):extra=max(extra,2*align(max_weight+ALIGN))
     batch_extra=16*(max(cfg.width,cfg.ffn)+max(cfg.width,cfg.ffn,cfg.vocab)) if getattr(args,"q8_batch",False) else 0
     if batch_extra>=args.gpu_mib*MIB and batch_extra:raise MemoryError("Q8 batch scratch exceeds GPU cap")
     placement = quant_plan(cfg, manifest, args.ram_mib*MIB, args.gpu_mib*MIB-batch_extra,
@@ -270,6 +279,7 @@ class LocalEngine:
         self.engine = self.device = None
         self.tokenizer = None
         self.chat_template = None
+        self._prefix_session=None;self._prefix_tokens=();self._prefix_pos=0
         started = time.monotonic()
         self.min_host_available = available_ram()
         if self.min_host_available < (args.ram_mib + args.reserve_ram_mib)*MIB + HOST_MARGIN:
@@ -286,6 +296,10 @@ class LocalEngine:
                 cfg, manifest = describe(args.model, args.sha256, args.context)
                 placement_for(placement_args, cfg, manifest)
             driver_cls, engine_cls = backend_classes(args.backend)
+            if getattr(args,"pinned_io",False) or getattr(args,"prefer_pinned_io",False):
+                from .quant_cuda import QuantCuda
+                from .general_pinned_borrowed_gguf import GeneralPinnedBorrowedGGUF
+                driver_cls,engine_cls=QuantCuda,GeneralPinnedBorrowedGGUF
             if getattr(args,"q8_batch",False):
                 from .q8_batch_cuda import Q8BatchCuda
                 from .q8_batch_gguf import Q8BatchGGUF
@@ -318,6 +332,12 @@ class LocalEngine:
                     engine_cls=AdapterGGUFEngine
                 else:options["adapter_gpu_budget"]=args.adapter_gpu_mib*MIB
             self.engine = self.stack.enter_context(engine_cls(args.model, **options))
+            if getattr(args,"pinned_io",False) or getattr(args,"prefer_pinned_io",False):
+                # Explicit mode fails closed. Desktop selection may fall back only after
+                # all registered pages have been released, with unchanged accounting.
+                try:self.engine.enable_pin(1024*MIB)
+                except (MemoryError,RuntimeError,OSError,AttributeError):
+                    if not getattr(args,"prefer_pinned_io",False) or self.engine.pinned:raise
             self.placement = placement_for(placement_args, self.engine.cfg, self.engine.manifest)
             if args.backend in GPU_RESIDENT_BACKENDS:
                 extra=getattr(self.engine,"adapter_bytes",0)+getattr(self.engine,"adapter_scratch",0)
@@ -356,10 +376,12 @@ class LocalEngine:
         if deadline is not None and time.monotonic() > deadline:
             raise RequestDeadline("generation deadline at token boundary")
 
-    def generate(self, payload, *, stop_token=None):
+    def generate(self, payload, *, stop_token=None, cache_session=None):
         if self.failed:
             raise RuntimeError("engine faulted; restart required")
         prompt, count = validate_tokens(payload, self.engine.cfg)
+        if cache_session is not None and (not getattr(self.args,"prefix_cache",False) or not isinstance(cache_session,str) or not re.fullmatch(r"[0-9a-f]{32}",cache_session)):
+            raise ValueError("prefix cache requires an enabled engine and a 32-digit session ID")
         if stop_token is not None and (type(stop_token) is not int or not 0<=stop_token<self.engine.cfg.vocab):
             raise ValueError("invalid stop token")
         engine = self.engine
@@ -381,7 +403,16 @@ class LocalEngine:
         borrowed_before=getattr(reader,"borrowed_bytes",0);copied_before=getattr(reader,"copied_bytes",0)
         lookup=getattr(self.args,"lookup",False)
         if lookup and stop_token is not None:raise ValueError("lookup currently supports token IDs only")
-        lookup_receipt=None;lookup_digest=None
+        lookup_receipt=None;lookup_digest=None;shared=0;prefill_calls=0
+        # Only the previous fully evaluated batch blocks in the SAME session and
+        # immutable engine are reusable. Every ordinary request or session change
+        # invalidates the logical cache; no persistence or extra KV allocation.
+        if cache_session is not None and cache_session==self._prefix_session and engine.pos==self._prefix_pos and not getattr(engine,"queue",None) and getattr(engine,"future",None) is None:
+            for previous,current in zip(self._prefix_tokens,prompt):
+                if previous!=current:break
+                shared+=1
+            shared=(min(shared,len(prompt)-1)//4)*4
+        self._prefix_session=None;self._prefix_tokens=();self._prefix_pos=0
         try:
             self.guard(deadline)
             if lookup:
@@ -392,8 +423,10 @@ class LocalEngine:
                 lookup_receipt={"target_calls":v["target_calls"],"verification_calls":sum(d["width"]>1 for d in v["decisions"]),
                     "extra_accepted":sum(d["accepted"]-1 for d in v["decisions"])}
             else:
-                engine.reset()
-                for offset in range(0, len(prompt), 4 if self.args.batch_prefill else 1):
+                if shared:engine.pos=shared
+                else:engine.reset()
+                for offset in range(shared, len(prompt), 4 if self.args.batch_prefill else 1):
+                    prefill_calls+=1
                     self.guard(deadline)
                     if self.args.batch_prefill:
                         logits = engine.batch_step(prompt[offset:offset+4])[-1]
@@ -425,6 +458,8 @@ class LocalEngine:
             self.failed = True
             raise
         elapsed = time.perf_counter() - start
+        if cache_session is not None:
+            self._prefix_session=cache_session;self._prefix_tokens=tuple(prompt[:len(prompt)//4*4]);self._prefix_pos=engine.pos
         # Resident and graph map precisely one encoded embedding row per step.
         # This is a logical extent, not observed physical cache/device IO.
         logical_bytes = (engine.read_bytes-bytes_before if hybrid else
@@ -432,7 +467,7 @@ class LocalEngine:
         if self.args.backend in ("token-graph","bundle-graph"):
             logical_bytes = 0
         return {"tokens": tokens, "model_sha256": self.args.sha256, "mode": "greedy_token_ids", "backend": self.args.backend,
-                "logits_sha256": lookup_digest if lookup else (None if token_only else trace.hexdigest()), "lookup":lookup_receipt, "q8_batch_calls":getattr(engine,"batch_calls",0)-batch_before,"token_only": token_only, "setup_s": self.setup_s,
+                "prefix_cache_tokens":shared,"prefill_calls":prefill_calls, "logits_sha256": lookup_digest if lookup else (None if token_only else trace.hexdigest()), "lookup":lookup_receipt, "q8_batch_calls":getattr(engine,"batch_calls",0)-batch_before,"token_only": token_only, "setup_s": self.setup_s,
                 "prefill_s": prefill, "decode_s": decode, "generation_s": elapsed,
                 "tokens_per_generation_s": len(tokens)/elapsed if elapsed>0 else None,
                 "post_prefill_tokens_per_s": (len(tokens)-1)/decode if len(tokens) > 1 and decode>0 else None,
@@ -440,12 +475,12 @@ class LocalEngine:
                 "logical_weight_read_bytes": logical_bytes,
                 "logical_read_basis": "engine read counter" if hybrid else ("resident device embedding, zero request-time host reads" if self.args.backend in ("token-graph","bundle-graph") else "encoded embedding row extent multiplied by executed steps"),
                 "uncached_read_bytes": engine.direct_reader.os_bytes-disk_before if disk_before is not None else None,
-                "borrowed_disk_bytes":getattr(reader,"borrowed_bytes",0)-borrowed_before if getattr(self.args,"borrow_disk",False) else None,
-                "copied_disk_bytes":getattr(reader,"copied_bytes",0)-copied_before if getattr(self.args,"borrow_disk",False) else None,
+                "borrowed_disk_bytes":getattr(reader,"borrowed_bytes",0)-borrowed_before if (getattr(self.args,"borrow_disk",False) or getattr(self.args,"pinned_io",False) or getattr(self.args,"prefer_pinned_io",False)) else None,
+                "copied_disk_bytes":getattr(reader,"copied_bytes",0)-copied_before if (getattr(self.args,"borrow_disk",False) or getattr(self.args,"pinned_io",False) or getattr(self.args,"prefer_pinned_io",False)) else None,
                 "gpu_h2d_bytes": self.device.h2d-gpu_before if gpu_before is not None else None,
                 "gpu_d2h_bytes": self.device.d2h-gpu_out_before if gpu_out_before is not None else None,
                 "gpu_peak_payload_bytes": self.device.peak if self.device is not None else None,
-                "placement": self.placement,
+                "placement": self.placement, "pinned_host_bytes":getattr(engine,"pinned_bytes",0),
                 "adapter_manifest_sha256":getattr(self.args,"adapter_sha",None),
                 "adapter_payload_bytes":getattr(engine,"adapter_bytes",0),
                 "adapter_ram_cap_bytes":(getattr(self.args,"adapter_ram_mib",None) or 0)*MIB,
@@ -464,11 +499,11 @@ class LocalEngine:
     def generate_text(self,payload):
         if self.failed:raise RuntimeError("engine faulted; restart required")
         if getattr(self.args,"lookup",False):raise ValueError("lookup currently supports token IDs only")
-        if not isinstance(payload,dict) or set(payload)!={"text","max_new_tokens"} or not isinstance(payload["text"],str) or not payload["text"]:
+        if not isinstance(payload,dict) or not {"text","max_new_tokens"}<=set(payload) or not set(payload)<={"text","max_new_tokens","cache_session"} or not isinstance(payload["text"],str) or not payload["text"]:
             raise ValueError("plain nonempty text request required")
         t=self.text_tokenizer()
         ids=t.encode(payload["text"])
-        result=self.generate({"tokens":ids,"max_new_tokens":payload["max_new_tokens"]},stop_token=t.eos)
+        result=self.generate({"tokens":ids,"max_new_tokens":payload["max_new_tokens"]},stop_token=t.eos,cache_session=payload.get("cache_session"))
         result.update(mode="greedy_plain_text",text=t.decode(result["tokens"]),
             prompt_token_count=len(ids),stop_reason="eos" if result["tokens"][-1]==t.eos else "length")
         return result
@@ -481,7 +516,7 @@ class LocalEngine:
         if self.failed:raise RuntimeError("engine faulted; restart required")
         if self.chat_template!=YI_TEMPLATE_ID or getattr(self.args,"lookup",False):raise ValueError("model-specific chat template is not supported; use /v1/generate-text or token IDs")
         t=self.text_tokenizer();ids,count=validate_chat_request(payload,self.args.sha256,self.engine.cfg.context,t)
-        result=self.generate({"tokens":ids,"max_new_tokens":count},stop_token=t.eos)
+        result=self.generate({"tokens":ids,"max_new_tokens":count},stop_token=t.eos,cache_session=payload.get("cache_session"))
         output,neutralized=neutralize_generated_markers(t.decode(result["tokens"]));result["neutralized_control_delimiters"]=neutralized;finish="stop" if result["tokens"][-1]==t.eos else "length"
         return {"id":"chatcmpl-"+secrets.token_hex(12),"object":"chat.completion","created":int(time.time()),"model":self.args.sha256,
                 "choices":[{"index":0,"message":{"role":"assistant","content":output},"finish_reason":finish}],
@@ -614,7 +649,7 @@ class Handler(BaseHTTPRequestHandler):
                          "gpu_budget_mib": args.gpu_mib, "host_available_mib": host_available,
                          "gpu_peak_payload_bytes": runtime.device.peak if runtime.device is not None else None,
                          "deadline_s": args.deadline_s, "setup_s": runtime.setup_s, "chat_template": runtime.chat_template,
-                         "text_enabled": not getattr(args, "lookup", False), "placement": runtime.placement})
+                         "text_enabled": not getattr(args, "lookup", False), "prefix_cache":getattr(args,"prefix_cache",False),"pinned_io":getattr(runtime.engine,"pinned_bytes",0)>0,"pinned_host_bytes":getattr(runtime.engine,"pinned_bytes",0), "placement": runtime.placement})
 
     def do_GET(self):
         if self.server.gui:
@@ -719,7 +754,7 @@ def parser():
     p = argparse.ArgumentParser(prog="neuraflux", description="Neuraflux local research engine (GGUF token IDs)")
     subs = p.add_subparsers(dest="cmd", required=True)
     subs.add_parser("gui-launch", help="open the optional desktop launcher (Tk requires a graphical desktop)")
-    for cmd in ("inspect", "generate", "serve"):
+    for cmd in ("inspect", "generate", "serve", "serve-batch"):
         sub = subs.add_parser(cmd)
         sub.add_argument("--model", required=True)
         sub.add_argument("--sha256", required=True)
@@ -741,14 +776,21 @@ def parser():
             sub.add_argument("--reserve-ram-mib", type=int, default=4096)
             sub.add_argument("--deadline-s", type=int, default=120)
             sub.add_argument("--batch-prefill", action="store_true")
+            sub.add_argument("--prefix-cache",action="store_true",help="Single explicit session: reuse full causal prefill blocks in existing KV; no persistence")
             sub.add_argument("--lookup",action="store_true",help="fixed greedy exact history lookup; hybrid batch-prefill token IDs only")
             sub.add_argument("--q8-batch",action="store_true",help="fused Q8 GPU matvec for two to four positions; explicit GPU scratch")
             sub.add_argument("--borrow-disk",action="store_true",help="two aligned borrowed read buffers; synchronous GPU consumption")
+            sub.add_argument("--pinned-io",action="store_true",help="experimental pinned direct read slots (hybrid GPU streaming, explicit opt-in)")
+            sub.add_argument("--prefer-pinned-io",action="store_true",help="try pinned slots; fall back to copied slots only after safe release")
             sub.add_argument("--token-only", action="store_true", help="token-graph or bundle-graph; omit full-logit digest, retain device finite/greedy checks")
     source=subs.choices["generate"].add_mutually_exclusive_group(required=True)
     source.add_argument("--tokens", help="JSON array of existing token IDs")
     source.add_argument("--text", help="ordinary raw text; supported Llama/SentencePiece vocabulary only")
     subs.choices["generate"].add_argument("--max-new-tokens", type=int, required=True)
+    subs.choices["serve-batch"].add_argument("--port",type=int,default=8766)
+    subs.choices["serve-batch"].add_argument("--parallel-slots",type=int,default=2)
+    subs.choices["serve-batch"].add_argument("--pending-limit",type=int,default=8)
+    subs.choices["serve-batch"].add_argument("--batch-window-ms",type=int,default=5)
     subs.choices["serve"].add_argument("--port", type=int, default=8765)
     subs.choices["serve"].add_argument("--desktop-ready",action="store_true",help=argparse.SUPPRESS)
     subs.choices["serve"].add_argument("--gui", action="store_true", help="enable the local browser interface (same model and token; no external access)")
@@ -765,6 +807,12 @@ def main(argv=None):
         if args.cmd == "inspect":
             print(json.dumps(inspect_model(args), allow_nan=False))
             return 0
+        if args.cmd == "serve-batch":
+            token=os.environ.get("NEURAFLUX_API_TOKEN","")
+            if not re.fullmatch(r"[A-Za-z0-9_-]{32,128}",token):
+                raise ValueError("NEURAFLUX_API_TOKEN must be 32-128 URL-safe characters")
+            from .continuous_api import serve_batch
+            return serve_batch(args,token)
         if args.cmd == "serve":
             if args.desktop_ready:
                 if args.port != 0:raise ValueError("desktop readiness requires child-owned ephemeral port")

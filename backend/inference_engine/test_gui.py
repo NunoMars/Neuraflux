@@ -119,6 +119,15 @@ class GuiTest(unittest.TestCase):
         else:self.fail("launcher engine not ready")
         self.assertEqual(self.request("/gui/status")[0],200)
 
+    @unittest.skipUnless(sys.platform=="win32","Windows direct disk flags")
+    def test_large_desktop_auto_streams_gpu_and_ssd(self):
+        from .runtime import Config
+        path=Path(self.tmp.name)/"larger-fixture.gguf";sha=make_gguf(path,config=Config(4096,256,1,8,2,4096,32),quant_kind="q8_0")
+        self.assertGreater(path.stat().st_size,2*1024**2)
+        dll=Path(self.tmp.name)/"nvrtc64_fixture.dll";dll.write_bytes(b"not executed")
+        cmd=launch_command(str(path),sha,16,1,1,str(dll),port=0,desktop_private=True)
+        for flag in ("--stream-gpu","--direct","--prefetch","--batch-prefill","--prefix-cache"):self.assertIn(flag,cmd)
+
     def test_desktop_widget_flow_if_display_available(self):
         # Actual native entry point, Tk widgets, CPU model and local HTTP API.
         try:
@@ -131,6 +140,11 @@ class GuiTest(unittest.TestCase):
         errors=[];completed=[];instances=[];history_path=Path(self.tmp.name)/"history.json";browser=[]
         def construct(root):
             ui=NativeStudio(root);instances.append(ui)
+            self.assertEqual(str(ui.prompt.cget("state")),"disabled")
+            self.assertIn("Choose a local",ui.model_gate_text.get())
+            self.assertFalse(ui.model_panel_open)
+            self.assertFalse(ui.spinner_label.grid_info())
+            self.assertTrue(ui.light_theme);ui.toggle_theme();self.assertFalse(ui.light_theme);ui.toggle_theme()
             window.after(100,choose)
             return ui
         def fail(exc):
@@ -148,16 +162,17 @@ class GuiTest(unittest.TestCase):
                     if not ui.preparing and not ui.loading:raise AssertionError(ui.notice.get())
                     window.after(100,wait_ready);return
                 self.assertEqual(ui.info["model_sha256"],self.sha);self.assertEqual(ui.info["context"],32);self.assertEqual(ui.info["gpu_budget_mib"],0)
-                self.assertTrue(ui.endpoint.get().startswith("http://127.0.0.1:"));self.assertEqual(str(ui.send_button.cget("state")),"normal")
+                self.assertTrue(ui.endpoint.get().startswith("http://127.0.0.1:"));self.assertEqual(str(ui.send_button.cget("state")),"normal");self.assertEqual(str(ui.prompt.cget("state")),"normal");self.assertIn("Ready",ui.model_gate_text.get())
                 # Actual independent API client works, invalid bearer fails.
                 self.assertEqual(local_api(ui.port,ui.token,"/health")["status"],"ready")
                 with self.assertRaisesRegex(RuntimeError,"HTTP 401"):local_api(ui.port,"invalid","/health")
-                ui.mode.set(MODES[1]);ui.max_tokens.set("2");ui.prompt.insert("1.0","Hello");ui.send_button.invoke();window.after(100,wait_response)
+                ui.mode.set(MODES[1]);ui.max_tokens.set("2");ui.prompt.insert("1.0","Hello");ui.send_button.invoke();self.assertTrue(ui.spinner_label.grid_info());self.assertEqual(str(ui.prompt.cget("state")),"disabled");window.after(100,wait_response)
             except BaseException as exc:fail(exc)
         def wait_response():
             try:
                 ui=instances[0]
                 if ui.busy:window.after(100,wait_response);return
+                self.assertFalse(ui.spinner_label.grid_info());self.assertEqual(str(ui.prompt.cget("state")),"normal")
                 self.assertEqual(ui.turns[-1]["role"],"assistant",ui.notice.get());self.assertNotEqual(ui.metrics["count"].get(),"—");self.assertEqual(ui.metrics["gpu"].get(),"Unavailable")
                 self.assertIn("NEURAFLUX",ui.transcript.get("1.0","end"));self.assertEqual(len(browser),0)
                 ui.mode.set(MODES[2]);ui.max_tokens.set("2");ui.prompt.insert("1.0","[1,2]");ui.send_button.invoke();window.after(100,wait_tokens)
@@ -170,6 +185,14 @@ class GuiTest(unittest.TestCase):
                 ui.save_button.invoke();raw=history_path.read_bytes();self.assertNotIn(ui.token.encode(),raw);self.assertEqual(len(validate_history(json.loads(raw))),4)
                 from .exchange_journal import Journal
                 self.assertEqual(Journal(Path(self.tmp.name)/"desktop.sqlite3").turns(ui.history_id),ui.turns)
+                old_id=ui.history_id;old_turns=list(ui.turns)
+                project=ui.journal.create_project("Fixture Project")
+                ui.refresh_sidebar();ui.project_filter.set("Fixture Project");ui.refresh_sidebar()
+                ui.move_current();self.assertEqual(ui.journal.list_chats(project,all_chats=False)[0][0],old_id)
+                ui.new_button.invoke();self.assertEqual(ui.turns,[])
+                self.assertEqual(len(ui.chat_rows),1)
+                ui.chat_list.selection_clear(0,"end");ui.chat_list.selection_set(0);ui.select_sidebar_chat()
+                self.assertEqual(ui.history_id,old_id);self.assertEqual(ui.turns,old_turns)
                 ui.new_button.invoke();self.assertEqual(ui.turns,[])
                 ui.open_button.invoke();self.assertEqual(len(ui.turns),4)
                 port,token=ui.port,ui.token;old_session,old_info=ui.session,ui.info

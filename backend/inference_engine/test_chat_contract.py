@@ -31,7 +31,7 @@ class ChatContractTest(unittest.TestCase):
     def test_auto_profile_budget(self):
         profile=auto_profile(self.model,available_bytes=10000*MIB,gpu_info=(0,"CPU"),nvrtc_path="");self.assertEqual(profile.context,128);self.assertGreater(profile.ram_mib,0);self.assertLessEqual(profile.ram_mib+4096+128,10000);self.assertEqual(profile.gpu_mib,0)
         dll=Path(self.tmp.name)/"nvrtc64_120_0.dll";dll.write_bytes(b"mock runtime");(dll.parent/"nvrtc-builtins64_129.dll").write_bytes(b"mock companion")
-        profile=auto_profile(self.model,available_bytes=10000*MIB,gpu_info=(4096,"GPU"),nvrtc_path=str(dll));self.assertEqual(profile.gpu_mib,2048);self.assertEqual(profile.backend,"hybrid")
+        profile=auto_profile(self.model,available_bytes=10000*MIB,gpu_info=(4096,"GPU"),nvrtc_path=str(dll));self.assertEqual(profile.gpu_mib,2560);self.assertEqual(profile.backend,"hybrid")
         with self.assertRaises(MemoryError):auto_profile(self.model,available_bytes=4096*MIB,gpu_info=(0,"CPU"),nvrtc_path="")
     def test_explicit_nvrtc_pins_refuse_modified_files(self):
         from .auto_profile import installed_nvrtc
@@ -40,9 +40,9 @@ class ChatContractTest(unittest.TestCase):
         with patch("inference_engine.auto_profile.sys.platform","win32"),patch.dict(os.environ,pins):
             self.assertEqual(installed_nvrtc(),str(dll.resolve()));builtins.write_bytes(b"modified");self.assertEqual(installed_nvrtc(),"")
 
-    def start(self,path,sha,context=128):
+    def start(self,path,sha,context=128,prefix=False):
         if available_ram()<4352*MIB:self.skipTest("physical host reserve unavailable")
-        port=free_port();cmd=launch_command(str(path),sha,context,8,port=port);env=dict(os.environ,NEURAFLUX_API_TOKEN=TOKEN,PYTHONPATH=str(BACKEND));process=subprocess.Popen(cmd,cwd=BACKEND,env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+        port=free_port();cmd=launch_command(str(path),sha,context,8,port=port);env=dict(os.environ,NEURAFLUX_API_TOKEN=TOKEN,PYTHONPATH=str(BACKEND));cmd+=(["--batch-prefill","--prefix-cache"] if prefix else []);process=subprocess.Popen(cmd,cwd=BACKEND,env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
         def stop():
             if process.poll() is None:process.terminate()
             process.communicate(timeout=10)
@@ -94,6 +94,19 @@ class ChatContractTest(unittest.TestCase):
                 self.assertEqual(client.xlen(key),1);client.delete(key)
                 fallback=local_api(port,TOKEN,"/v1/history");self.assertEqual(fallback["source"],"sqlite");self.assertEqual(fallback["events"],data["events"])
             finally:client.delete(key);client.close()
+
+    def test_api_prefix_cache_exact_and_session_isolation(self):
+        port=self.start(self.model,self.sha,prefix=True);session="a"*32;other="b"*32
+        def request(text,cache=None):
+            body={"model":self.sha,"messages":[{"role":"user","content":text}],"max_tokens":2}
+            if cache is not None:body["cache_session"]=cache
+            return local_api(port,TOKEN,"/v1/chat/completions",body)["neuraflux"]
+        request("Hello world",session);warm=request("Hello again",session);cold=request("Hello again")
+        self.assertGreater(warm["prefix_cache_tokens"],0);self.assertEqual(warm["prefix_cache_tokens"]%4,0);self.assertEqual(warm["tokens"],cold["tokens"]);self.assertEqual(warm["logits_sha256"],cold["logits_sha256"]);self.assertLess(warm["prefill_calls"],cold["prefill_calls"])
+        request("Hello world",session);cross=request("Hello again",other);self.assertEqual(cross["prefix_cache_tokens"],0);self.assertEqual(cross["logits_sha256"],cold["logits_sha256"])
+        with self.assertRaisesRegex(RuntimeError,"HTTP 400"):request("Hello again","bad-session")
+        port2=self.start(self.model,self.sha)
+        with self.assertRaisesRegex(RuntimeError,"HTTP 400"):local_api(port2,TOKEN,"/v1/chat/completions",{"messages":[{"role":"user","content":"Hello"}],"max_tokens":2,"cache_session":session})
 
     def test_unrecognised_model_refuses_chat(self):
         model=Path(self.tmp.name)/"plain.gguf";sha=make_gguf(model,text_vocab=True);port=self.start(model,sha,32)

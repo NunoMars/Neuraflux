@@ -68,7 +68,7 @@ def encode_yi(tokenizer,messages):
 
 
 def validate_chat_request(payload,model_id,context,tokenizer):
-    allowed={"model","messages","max_tokens","stream","temperature","top_p","n"}
+    allowed={"model","messages","max_tokens","stream","temperature","top_p","n","cache_session"}
     if not isinstance(payload,dict) or not set(payload)<=allowed or "messages" not in payload:raise ValueError("unsupported chat completion fields")
     if payload.get("model",model_id)!=model_id:raise ValueError("model must match GET /v1/models")
     if payload.get("stream",False) is not False:raise ValueError("streaming is not supported; use stream=false")

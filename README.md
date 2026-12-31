@@ -76,6 +76,20 @@ Token-ID requests use POST /v1/generate with a JSON array under tokens; check GE
 4. Conversation mode includes earlier successful turns from the same verified model. A detected and verified Yi chat template uses structured messages automatically; elsewhere it is explicit generic plain-text role dialogue, not model-specific template emulation. Plain text continuation and integer token IDs are also available. Desktop turns are saved to a private local SQLite journal by default. **History** reopens earlier conversations; uncheck **Save locally** for future private turns, or use **Save transcript** for an explicit JSON export. Existing history is not deleted by unchecking. No API credentials are included in exported history. Saved files are atomically replaced with private owner-only permissions (POSIX mode 0600 / protected Windows owner-only DACL). Older Yi context pairs may be omitted with an explicit notice when its bounded context window is full; the full transcript is retained. Generated control delimiters are neutralized before reuse.
 5. The same engine exposes authenticated local endpoints while the model is loaded. Copy its actual loopback endpoint and token from the API panel. Stop the model when finished. The browser interface remains optional; choose it explicitly if desired.
 
+### Local assistant (read-only preview)
+
+Open **Local assistant (preview)** in the left sidebar, choose one specific local project folder, and search filenames. Select up to three exact text files, optionally preview one, enter a question and explicitly confirm the analysis. Only those selected files are sent to the already loaded authenticated loopback model. The answer shows its sources and stays in this temporary dialog, outside chat history, SQLite, Redis and the conversational prefix cache. No cloud API, arbitrary shell, background monitoring, file writes or automatic actions. The loaded tokenizer/context limits still apply; large input is refused. Avoid sensitive or concurrently modified directories. This is a bounded assistant preview, not full desktop automation. See [local assistant laboratory](docs/LOCAL_AGENT_LAB.md) for precise limits.
+
+### Updates from Local Studio
+
+Click **Updates** to check the project's public GitHub release channel (including prereleases, because these builds are experimental). A newer version must have the expected platform-specific installer with a GitHub SHA-256 digest and matching published sidecar. Click **Download update** to fetch and verify it; the installer is never executed automatically. Click **Install update** after stopping the current model, then approve the system installer. Only Windows x64 and Ubuntu 24.04 amd64 installer assets are accepted. Windows Setup is unsigned; do not disable OS protection. Installation is per-version and does not overwrite your models or SQLite history. No network request is made unless you select Updates. No automatic downgrade or silent install. This is a verified download mechanism, not code signing.
+
+### Large models and exact prefix reuse
+
+The 0.9.7 candidate introduces an opt-in single-session in-memory KV prefix cache (distinct from SQLite/Redis exchange history). Native Studio enables it automatically in hybrid conversation mode, with a fresh random session ID for each conversation view. It only reuses complete causal four-token prefill blocks from the immediately preceding matching session and the same immutable engine. It does not reuse decode-only positions, share KV across sessions, add KV copies, persist KV or change generated token semantics. For service use enable `--batch-prefill --prefix-cache` on the hybrid engine and include `cache_session` (32 lowercase hex characters) in `/v1/chat/completions` or `/v1/generate-text`. Requests without it invalidate reuse. Treat session IDs as a local single-owner optimization, not multi-tenant isolation or authentication. Responses include `prefix_cache_tokens` and `prefill_calls`. Large Windows desktop models automatically enable guarded GPU streaming and direct/prefetched SSD reads when weights exceed combined budgets. Larger file-backed models start with conservative context/outputs and can be adjusted voluntarily.
+
+A sealed experimental 34B Q4 prefix benchmark on RTX2050 (4 GiB) with the 0.9.6 engine and identical quantized prompt math measured a second 11-input/2-output request at 52.32 s cold vs 24.69 s with 8 cached input tokens (2.12x, exact output IDs and full logits). Physical SSD reads halved from 61.85 GB to 30.92 GB. This is a warm shared-prefix result, not a cold-start or decode acceleration claim; producing unrelated tokens still rereads weights. A separate actual 0.9.6 Chat API 28-input/4-output 34B request completed at 0.084 tokens/s after prefill (model 19.47 GB); no general speed/quality superiority is claimed.
+
 ### Durable history and Redis cache
 
 Native Studio uses a small owner-private SQLite file (Windows `%LOCALAPPDATA%/Neuraflux/conversation.sqlite3`, Linux `~/.local/share/Neuraflux/conversation.sqlite3`). SQLite is the durable source of truth; an atomic flushed replacement is used instead of plaintext WAL sidecars. It is not encryption at rest. Saved exchanges remain available across ordinary process restarts (not a guarantee against storage failure or power loss); **History** opens and can delete up to 100 recent local conversations (Redis copies expire separately). Turn persistence is bounded to 16 MiB per database; on write failure the interface explicitly reports that the turn was not saved and offers JSON export. Choose a separate history path with `NEURAFLUX_DESKTOP_HISTORY_DB`, or disable local autosave via `NEURAFLUX_NO_HISTORY=1`.
@@ -111,6 +125,83 @@ neuraflux serve --gui --model model.gguf --sha256 MODEL_SHA256 --ram-mib 2048 --
 
 Open `http://127.0.0.1:8765/gui/` and use the same local bearer token. This optional interface is same-origin only, does not expose a file browser API, does not store prompts or tokens, and does not request external services. The original CLI and HTTP routes are preserved. A native desktop application and web GUI are included in the deterministic zip application; native launch is `python neuraflux.pyz gui-launch`. No Python runtime, model, or NVIDIA redistributable is bundled in the source/zipapp distribution.
 
+## Continuous local HTTP API (experimental, explicitly opt-in)
+
+`serve-batch` is a separate, local-only service; the existing `serve`,
+native chat and plain-text APIs remain unchanged. Continuous scheduling
+admits new requests while other generations are running, shares weight
+passes across independent slots, and allocates private KV for each slot.
+There is no cross-session prefix sharing, persistence, browser/CORS access
+or automatic migration to this mode.
+
+```bash
+# Set NEURAFLUX_API_TOKEN in your terminal environment to a random,
+# URL-safe 32–128 character secret, then:
+neuraflux serve-batch --model model.gguf --sha256 MODEL_SHA256 --context 128 \
+  --ram-mib 3072 --parallel-slots 2 --pending-limit 8 --batch-window-ms 5 --port 8766
+```
+
+Send independent concurrent HTTP requests to the local listener, with
+`Authorization: Bearer <NEURAFLUX_API_TOKEN>` and JSON content type.
+Available POST routes:
+
+- `/v1/batch/generate`: `{"tokens":[1,2,3],"max_new_tokens":4}` (integer token IDs).
+- `/v1/generate-text`: `{"text":"Hello","max_new_tokens":4}` for a supported
+  Llama/SentencePiece tokenizer. Returns decoded text, tokens, digest and stop reason.
+- `/v1/chat/completions`: only if the GGUF's exact recognized Yi ChatML
+  template and tokenizer contract are valid, for example
+  `{"model":"MODEL_SHA256","messages":[{"role":"user","content":"Hello"}],"max_tokens":4,"stream":false,"temperature":0}`.
+  Returns a non-streaming OpenAI-compatible completion with usage, finish reason
+  and Neuraflux per-request digests/timing. Roles and context limits are checked.
+
+Tokenization, recognized template rendering, inference and decoding
+all run on the same owner thread; one invalid/expired request cannot mutate
+another slot. Only greedy decoding is supported (`temperature=0`, `top_p=1`,
+`n=1`); no stream, arbitrary templates or `cache_session`. Text input is
+bounded to 8192 UTF-8 bytes and the configured model context. No implicit
+conversation storage, prefix sharing or Redis history is enabled.
+
+Authenticated `GET /v1/models` advertises the exact model SHA,
+`text_enabled` and recognized `chat_template` when available.
+`GET /health` includes available routes, tokenizer reservation, global
+batch steps, scheduled rows, multi-slot steps and cumulative engine read
+counters; those counters are not attributed to individual clients. Tokenizer,
+text output and HTTP mailbox reservations are included in the declared host
+RAM cap. An unsupported tokenizer or insufficient tokenizer budget leaves
+token-ID generation available; the optional text/chat routes refuse requests.
+Responses include generation/first-token durations including queue time.
+
+Limits: 2–4 simultaneous independent KV slots, 2–32 total outstanding
+requests (must be at least the slot count), 0–50 ms idle coalescing
+window, 128 generated token maximum, and a bounded HTTP listener. 429 is
+admission saturation; 408 is a deadline including queue and tokenizer
+work. A timeout does not interrupt a running tokenizer/kernel; the owner
+discards its output and clears its slot at a safe boundary. Disconnection
+does not imply immediate cancellation. A shared engine fault fails all
+pending requests, requiring restart. No model downloads, automatic
+background execution or external serving are offered.
+
+Windows GPU mode is experimental: fused Q8_0, or explicit --pinned-io for the general-quant direct path. It requires
+explicit direct/prefetch/streaming, a positive GPU budget and verified
+NVRTC + builtins SHA-256 pins. Example (replace every placeholder with
+verified local values):
+
+```powershell
+neuraflux serve-batch --model MODEL.gguf --sha256 MODEL_SHA256 --context 64 `
+  --ram-mib 3072 --gpu-mib 2304 --direct --prefetch --stream-gpu `
+  --nvrtc NVRTC.dll --nvrtc-sha256 NVRTC_SHA256 --nvrtc-builtins-sha256 BUILTINS_SHA256 `
+  --parallel-slots 2 --pending-limit 3 --deadline-s 120 --port 8766
+```
+
+CPU synthetic tests exercise a real CLI listener and zipapp with token,
+plain-text and recognized Yi chat HTTP requests, including concurrent
+mixed routes with exact greedy tokens, logits digests, decoded responses
+and usage compared with serial generation. Tests cover queue overload,
+deadline isolation during tokenizer or kernel work, slot reuse and
+auth/host restrictions. Real-model GPU text/chat HTTP parity and throughput require separate validation.
+
+**Measured on a 4 GiB RTX 2050:** 7B Q8_0 real authenticated HTTP throughput +80.5% (17.27 to 9.57 s for three staggered requests), with identical logits and 44.4% fewer physical SSD reads. Research-engine results: +77.2% on 13B Q8_0 and +45.6% on 34B Q4_0. These are matched serial comparisons of Neuraflux, not competitor speed claims or universal guarantees. [Methodology and scope](docs/CONTINUOUS_BATCH_BENCHMARK.md).
+
 ## Supported scope and limitations
 
 Dense Llama-style RoPE/RMSNorm/SwiGLU architecture, including validated MHA and GQA configurations. GGUF Q4_0, Q8_0 and supported Q6_K/FP16 paths, subject to strict tensor, tokenizer and backend checks. Not all model families, quantization variants, chat templates or architectures are supported. Numerical parity and throughput are separate criteria. Long contexts and concurrent public serving need further qualification.
@@ -132,3 +223,7 @@ Neuraflux is the execution runtime. NeuraVium is the separate adaptive orchestra
 ## License
 
 Apache License 2.0. Model weights and third-party runtimes remain subject to their own licenses. The source repository contains no model weights or third-party runtimes. The Windows setup downloads third-party runtimes directly from upstream; the Linux packages include CPython and NumPy with license notices. NVIDIA runtimes and model weights are not bundled.
+
+**Local Studio conversations:** the light-first Studio keeps saved chats and projects in a left sidebar, with optional dark mode. The centre shows an explicit Choose model action before any message can be sent, and a live elapsed-time three-dot indicator while inspecting, loading, generating or analysing files. Model/API controls and detailed performance cards are tucked behind Model / API. Create, rename, move or select a conversation without changing the model; a new conversation starts a new context. SQLite keeps metadata and transcripts locally; Redis remains an optional exchange cache, not the source of truth.
+
+**Pinned direct I/O (experimental):** explicit Windows hybrid GPU option `--pinned-io` with `--direct --prefetch --stream-gpu`, without adapters or fused Q8 batch. Two aligned buffers fit within the declared RAM plan; pinning is capped at 1 GiB and fails closed. Local Studio may try this path for Windows models at least 16 GiB with pinned NVIDIA libraries and automatic SSD placement. If registration cannot safely complete, it uses copied buffers with honest telemetry.
