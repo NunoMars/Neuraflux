@@ -145,6 +145,29 @@ def linux_dependencies(stage):
     known=set()
     package_re=re.compile(r"^[a-z0-9][a-z0-9+.-]*(?::[a-z0-9][a-z0-9-]*)?$")
     verified=set()
+
+    def owner_for(path):
+        path=str(path)
+        if Path(path).resolve().is_relative_to(stage.resolve()):return set()
+        for candidate in (path,str(Path(path).resolve()),path.replace("/usr/lib/","/lib/",1),path.replace("/lib/","/usr/lib/",1)):
+            query=subprocess.run(["dpkg-query","-S",candidate],capture_output=True,text=True)
+            if query.returncode:continue
+            found=set()
+            for row in query.stdout.splitlines():
+                fields=row.split(": ",1)
+                if len(fields)!=2 or not fields[1].startswith("/"):continue
+                if fields[1]!=candidate and Path(fields[1]).resolve()!=Path(path).resolve():continue
+                proposed=fields[0].split(", ")
+                for owner in proposed:
+                    if not package_re.fullmatch(owner):continue
+                    if owner not in verified:
+                        status=subprocess.run(["dpkg-query","-W","-f=${db:Status-Abbrev}",owner],capture_output=True,text=True)
+                        if status.returncode or not status.stdout.startswith("ii"):continue
+                        verified.add(owner)
+                    found.add(owner.split(":")[0])
+            if found:return found
+        raise RuntimeError(f"No installed Debian package owns {path}")
+
     files=[stage/"runtime/bin/python3.15"]
     files.extend(p for p in (stage/"runtime/lib").rglob("*") if p.is_file() and (".so" in p.name))
     for file in files:
@@ -153,32 +176,19 @@ def linux_dependencies(stage):
         for line in result.stdout.splitlines():
             tokens=line.strip().split()
             path=next((x for x in tokens if x.startswith("/")),None)
-            if path is None or Path(path).resolve().is_relative_to(stage.resolve()):continue
-            owners=None
-            for candidate in (path,str(Path(path).resolve()),path.replace("/usr/lib/","/lib/",1),path.replace("/lib/","/usr/lib/",1)):
-                query=subprocess.run(["dpkg-query","-S",candidate],capture_output=True,text=True)
-                if query.returncode==0:
-                    found=[]
-                    for row in query.stdout.splitlines():
-                        fields=row.split(": ",1)
-                        if len(fields)!=2 or not fields[1].startswith("/"):continue
-                        if fields[1]!=candidate and Path(fields[1]).resolve()!=Path(path).resolve():continue
-                        proposed=fields[0].split(", ")
-                        for owner in proposed:
-                            if not package_re.fullmatch(owner):continue
-                            if owner not in verified:
-                                status=subprocess.run(["dpkg-query","-W","-f=${db:Status-Abbrev}",owner],capture_output=True,text=True)
-                                if status.returncode or not status.stdout.startswith("ii"):continue
-                                verified.add(owner)
-                            found.append(owner)
-                    if found:
-                        owners=found
-                        break
-            if owners is None:raise RuntimeError(f"No installed Debian package owns {path}")
-            known.update(owner.split(":")[0] for owner in owners)
+            if path is not None:known.update(owner_for(path))
+    # ldd sees shared libraries only. Tk also needs the Tcl/Tk script runtime.
+    # Ask the actual packaged Tk interpreter where its init scripts come from
+    # and resolve those precise files to installed distro packages as well.
+    runtime=stage/"runtime/bin/python3.15"
+    script="import json, tkinter; from pathlib import Path; r=tkinter.Tk(); r.withdraw(); print(json.dumps([str(Path(r.tk.call('info','library'))/'init.tcl'),str(Path(r.tk.call('set','tk_library'))/'tk.tcl')])); r.destroy()"
+    script_files=json.loads(run(runtime,"-I","-B","-c",script,capture_output=True,text=True,env=env).stdout)
+    if len(script_files)!=2:raise RuntimeError("Could not establish Tcl/Tk script dependencies.")
+    for source in script_files:
+        if not Path(source).is_file():raise RuntimeError(f"Missing Tcl/Tk initialization script: {source}")
+        known.update(owner_for(source))
     if "libc6" not in known:raise RuntimeError("Could not establish libc dependency.")
     return sorted(known)
-
 
 def build_deb(stage,output,temp):
     release=Path("/etc/os-release").read_text(encoding="utf-8")

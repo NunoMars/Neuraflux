@@ -65,16 +65,22 @@ static class Setup
     }
     static string Shortcut(string folder) { return Path.Combine(folder,"Neuraflux "+Version+".lnk"); }
     static void WriteShortcut(string path,string root) {
-        if(File.Exists(path))throw new IOException("Shortcut already exists: "+path);
-        Type type=Type.GetTypeFromProgID("WScript.Shell");
-        object shell=Activator.CreateInstance(type);
-        object shortcut=type.InvokeMember("CreateShortcut",BindingFlags.InvokeMethod,null,shell,new object[]{path});
-        Type st=shortcut.GetType();
-        st.InvokeMember("TargetPath",BindingFlags.SetProperty,null,shortcut,new object[]{Path.Combine(root,"Neuraflux.exe")});
-        st.InvokeMember("WorkingDirectory",BindingFlags.SetProperty,null,shortcut,new object[]{root});
-        st.InvokeMember("IconLocation",BindingFlags.SetProperty,null,shortcut,new object[]{Path.Combine(root,"neuraflux-logo.ico")+",0"});
-        st.InvokeMember("Description",BindingFlags.SetProperty,null,shortcut,new object[]{"Neuraflux private local AI"});
-        st.InvokeMember("Save",BindingFlags.InvokeMethod,null,shortcut,null);
+        if(File.Exists(path)||Directory.Exists(path))throw new IOException("Shortcut already exists: "+path);
+        string temporary=path+"."+Guid.NewGuid().ToString("N")+".lnk";
+        try {
+            Type type=Type.GetTypeFromProgID("WScript.Shell");
+            object shell=Activator.CreateInstance(type);
+            object shortcut=type.InvokeMember("CreateShortcut",BindingFlags.InvokeMethod,null,shell,new object[]{temporary});
+            Type st=shortcut.GetType();
+            st.InvokeMember("TargetPath",BindingFlags.SetProperty,null,shortcut,new object[]{Path.Combine(root,"Neuraflux.exe")});
+            st.InvokeMember("WorkingDirectory",BindingFlags.SetProperty,null,shortcut,new object[]{root});
+            st.InvokeMember("IconLocation",BindingFlags.SetProperty,null,shortcut,new object[]{Path.Combine(root,"neuraflux-logo.ico")+",0"});
+            st.InvokeMember("Description",BindingFlags.SetProperty,null,shortcut,new object[]{"Neuraflux private local AI"});
+            st.InvokeMember("Save",BindingFlags.InvokeMethod,null,shortcut,null);
+            File.Move(temporary,path); // no replace
+        } finally {
+            if(File.Exists(temporary))File.Delete(temporary);
+        }
     }
     static bool OwnShortcut(string path,string root) {
         if(!File.Exists(path))return false;
@@ -167,42 +173,137 @@ static class Setup
         }
         Progress("Verified. Finishing setup...",100);
     }
+    static List<string> ShortcutPaths() {
+        return new List<string>(){
+            Shortcut(Environment.GetFolderPath(Environment.SpecialFolder.Programs)),
+            Shortcut(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory))
+        };
+    }
+    static void CheckRegistrationAvailable(List<string> links) {
+        foreach(string link in links) {
+            if(File.Exists(link)||Directory.Exists(link))throw new IOException("Shortcut already exists: "+link);
+        }
+        using(var key=Registry.CurrentUser.OpenSubKey(UninstallKey))
+            if(key!=null)throw new IOException("An Installed Apps entry already exists for this version. Remove that installation before retrying.");
+    }
+    static void RemoveOwnedLinks(string root,IEnumerable<string> links) {
+        foreach(string link in links)if(OwnShortcut(link,root))File.Delete(link);
+    }
+    static void RemoveOwnedRegistry(string root) {
+        using(var key=Registry.CurrentUser.OpenSubKey(UninstallKey)) {
+            string location=key==null?null:key.GetValue("InstallLocation") as string;
+            if(!String.IsNullOrEmpty(location) && Same(location,root)) {
+                key.Close();Registry.CurrentUser.DeleteSubKeyTree(UninstallKey,false);
+            }
+        }
+    }
+    static void CollectStage(string root,string current,List<string> files,List<string> dirs) {
+        CheckAncestors(root,current);
+        foreach(string path in Directory.EnumerateFileSystemEntries(current)) {
+            FileAttributes attributes=File.GetAttributes(path);
+            if((attributes&FileAttributes.ReparsePoint)!=0)throw new IOException("Unexpected link in installation staging: "+path);
+            if((attributes&FileAttributes.Directory)!=0) {CollectStage(root,path,files,dirs);dirs.Add(path);}
+            else files.Add(path);
+        }
+    }
+    static void CleanupStage(string root) {
+        if(!Directory.Exists(root))return;
+        if(!Path.GetFileName(root).StartsWith(".neuraflux-staging-",StringComparison.Ordinal)
+           || (File.GetAttributes(root)&FileAttributes.ReparsePoint)!=0)
+            throw new IOException("Not an ordinary owned staging directory: "+root);
+        var files=new List<string>();var dirs=new List<string>();
+        CollectStage(root,root,files,dirs);
+        foreach(string file in files)File.Delete(file);
+        foreach(string dir in dirs.OrderByDescending(x=>x.Length))
+            if(Directory.Exists(dir)&&!Directory.EnumerateFileSystemEntries(dir).Any())Directory.Delete(dir,false);
+        if(!Directory.EnumerateFileSystemEntries(root).Any())Directory.Delete(root,false);
+    }
+    static void OwnedFiles(string root,IEnumerable<string> entries,out List<string> files,out HashSet<string> dirs) {
+        files=new List<string>();dirs=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var seen=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach(string entry in entries) {
+            string file=Under(root,entry);
+            CheckAncestors(root,file);
+            if(Same(file,Under(root,Marker)) || !seen.Add(file))throw new IOException("Invalid installation file manifest.");
+            if(Directory.Exists(file))throw new IOException("An installed file was replaced by a directory: "+file);
+            if(File.Exists(file)&&(File.GetAttributes(file)&FileAttributes.ReparsePoint)!=0)throw new IOException("Unsafe installed file.");
+            files.Add(file);
+            string dir=Path.GetDirectoryName(file);
+            while(!Same(dir,root)){dirs.Add(dir);dir=Path.GetDirectoryName(dir);}
+        }
+    }
+    static void DeleteEmptyFolders(string root,IEnumerable<string> dirs) {
+        foreach(string path in dirs.OrderByDescending(x=>x.Length))
+            if(Directory.Exists(path)&&!Directory.EnumerateFileSystemEntries(path).Any())Directory.Delete(path,false);
+        if(Directory.Exists(root)&&!Directory.EnumerateFileSystemEntries(root).Any())Directory.Delete(root,false);
+    }
+    static void PreflightFiles(IEnumerable<string> files) {
+        foreach(string file in files) {
+            if(!File.Exists(file))continue;
+            if((File.GetAttributes(file)&FileAttributes.ReadOnly)!=0)throw new IOException("An installed file is read-only. Check permissions and retry: "+file);
+            // Do not start removing an installation when its files are open.
+            // If a later race still causes a failure, the manifest and
+            // uninstall entry point remain available for retry.
+            try {using(var handle=new FileStream(file,FileMode.Open,FileAccess.Read,FileShare.None)){}}
+            catch(IOException e){throw new IOException("Close Neuraflux and other programs using its files, then retry. File: "+file,e);}
+        }
+    }
+    static void RollbackPublished(string root,IEnumerable<string> entries) {
+        List<string> files;HashSet<string> dirs;
+        OwnedFiles(root,entries,out files,out dirs);
+        foreach(string file in files)if(File.Exists(file))File.Delete(file);
+        string manifest=Under(root,Marker);
+        if(File.Exists(manifest))File.Delete(manifest);
+        DeleteEmptyFolders(root,dirs);
+    }
     static int Install(string root,bool shortcuts,bool quiet,string testCache) {
         root=Canonical(root);
         if(Directory.Exists(root)||File.Exists(root))throw new IOException("Install directory already exists. Uninstall that version first: "+root);
         string parent=Path.GetDirectoryName(root);
         if(!Directory.Exists(parent))Directory.CreateDirectory(parent);
         if((File.GetAttributes(parent)&FileAttributes.ReparsePoint)!=0)throw new IOException("Install parent must be an ordinary directory.");
-        // Stage in a new sibling directory. A failed extraction cannot leave
-        // a partly installed final application or overwrite a previous one.
+        List<string> links=shortcuts?ShortcutPaths():new List<string>();
+        if(shortcuts)CheckRegistrationAvailable(links);
         string staging=Path.Combine(parent,".neuraflux-staging-"+Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(staging);
+        List<string> installed=null;
+        bool published=false,registryCreated=false;
+        var createdLinks=new List<string>();
         try {
-            var installed=Extract(staging);
+            installed=Extract(staging);
             AddOfficialRuntime(staging,installed,testCache);
             File.WriteAllLines(Path.Combine(staging,Marker),new string[]{"Neuraflux "+Version}.Concat(installed));
-            Directory.Move(staging,root);
-        } catch(Exception e) {
-            throw new IOException("Setup did not install the application. Incomplete staging: "+staging,e);
-        }
-        if(shortcuts) {
-            string programs=Environment.GetFolderPath(Environment.SpecialFolder.Programs);
-            string desktop=Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
-            WriteShortcut(Shortcut(programs),root);WriteShortcut(Shortcut(desktop),root);
-            using(var key=Registry.CurrentUser.CreateSubKey(UninstallKey)) {
-                key.SetValue("DisplayName","Neuraflux "+Version);
-                key.SetValue("DisplayVersion",Version);
-                key.SetValue("Publisher","Neuraflux Project");
-                key.SetValue("DisplayIcon",Path.Combine(root,"neuraflux-logo.ico"));
-                key.SetValue("InstallLocation",root);
-                key.SetValue("UninstallString","\""+Path.Combine(root,"Uninstall.exe")+"\"");
-                key.SetValue("NoModify",1,RegistryValueKind.DWord);
-                key.SetValue("NoRepair",1,RegistryValueKind.DWord);
+            Directory.Move(staging,root);published=true;
+            if(shortcuts) {
+                CheckRegistrationAvailable(links);
+                foreach(string link in links) {
+                    WriteShortcut(link,root);createdLinks.Add(link);
+                }
+                using(var key=Registry.CurrentUser.CreateSubKey(UninstallKey)) {
+                    registryCreated=true;
+                    key.SetValue("InstallLocation",root);
+                    key.SetValue("DisplayName","Neuraflux "+Version);
+                    key.SetValue("DisplayVersion",Version);
+                    key.SetValue("Publisher","Neuraflux Project");
+                    key.SetValue("DisplayIcon",Path.Combine(root,"neuraflux-logo.ico"));
+                    key.SetValue("UninstallString","\""+Path.Combine(root,"Uninstall.exe")+"\"");
+                    key.SetValue("NoModify",1,RegistryValueKind.DWord);
+                    key.SetValue("NoRepair",1,RegistryValueKind.DWord);
+                }
             }
+        } catch(Exception e) {
+            try {
+                RemoveOwnedLinks(root,createdLinks);
+                if(registryCreated)RemoveOwnedRegistry(root);
+                if(published)RollbackPublished(root,installed);else CleanupStage(staging);
+            } catch(Exception cleanup) {
+                throw new IOException("Setup failed and cleanup needs attention at "+(published?root:staging)+": "+cleanup.Message,e);
+            }
+            throw new IOException("Setup did not install the application: "+e.Message,e);
         }
         if(!quiet) {
             if(MessageBox.Show("Neuraflux is installed. Start the application now?","Neuraflux",MessageBoxButtons.YesNo,MessageBoxIcon.Information)==DialogResult.Yes)
-                Process.Start(Path.Combine(root,"Neuraflux.exe"));
+                Process.Start(new ProcessStartInfo(Path.Combine(root,"Neuraflux.exe")){UseShellExecute=false,WorkingDirectory=root});
         }
         return 0;
     }
@@ -214,33 +315,22 @@ static class Setup
         if((File.GetAttributes(manifest)&FileAttributes.ReparsePoint)!=0)throw new IOException("Unsafe manifest.");
         string[] entries=File.ReadAllLines(manifest);
         if(entries.Length<2||entries[0]!="Neuraflux "+Version)throw new IOException("Unsupported installation manifest.");
-        var files=new List<string>();
-        var dirs=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach(string entry in entries.Skip(1)) {
-            string file=Under(root,entry);
-            CheckAncestors(root,file);
-            if(File.Exists(file)&&(File.GetAttributes(file)&FileAttributes.ReparsePoint)!=0)throw new IOException("Unsafe installed file.");
-            files.Add(file);
-            string dir=Path.GetDirectoryName(file);
-            while(!Same(dir,root)){dirs.Add(dir);dir=Path.GetDirectoryName(dir);}
-        }
-        if(Same(root,DefaultRoot)) {
-            foreach(string folder in new string[]{Environment.GetFolderPath(Environment.SpecialFolder.Programs),Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory)}) {
-                string link=Shortcut(folder);if(OwnShortcut(link,root))File.Delete(link);
-            }
-            using(var key=Registry.CurrentUser.OpenSubKey(UninstallKey)) {
-                if(key!=null&&Same((string)key.GetValue("InstallLocation",root),root)) {
-                    key.Close();Registry.CurrentUser.DeleteSubKeyTree(UninstallKey,false);
-                }
-            }
-        }
-        foreach(string file in files) {
+        List<string> files;HashSet<string> dirs;
+        OwnedFiles(root,entries.Skip(1),out files,out dirs);
+        PreflightFiles(files);
+        string uninstaller=Under(root,"Uninstall.exe");
+        // Preserve the retry path through file deletion. If a DLL was locked
+        // after preflight, Windows retains the manifest, links and registry.
+        foreach(string file in files.Where(f=>!Same(f,uninstaller))) {
             if(File.Exists(file)) File.Delete(file);
         }
+        if(Same(root,DefaultRoot)) {
+            RemoveOwnedLinks(root,ShortcutPaths());
+            RemoveOwnedRegistry(root);
+        }
+        if(files.Any(f=>Same(f,uninstaller))&&File.Exists(uninstaller))File.Delete(uninstaller);
         File.Delete(manifest);
-        foreach(string path in dirs.OrderByDescending(x=>x.Length))
-            if(Directory.Exists(path)&&!Directory.EnumerateFileSystemEntries(path).Any())Directory.Delete(path,false);
-        if(Directory.Exists(root)&&!Directory.EnumerateFileSystemEntries(root).Any())Directory.Delete(root,false);
+        DeleteEmptyFolders(root,dirs);
         if(!quiet)MessageBox.Show("Neuraflux removed. Any files that were not installed by Setup have been preserved.","Neuraflux",MessageBoxButtons.OK,MessageBoxIcon.Information);
         return 0;
     }
@@ -250,7 +340,7 @@ static class Setup
             string self=Assembly.GetExecutingAssembly().Location;
             if(args.Length>=3&&args[0]=="--remove-worker") {
                 int process=int.Parse(args[2]);
-                try{using(var p=Process.GetProcessById(process))p.WaitForExit(10000);}catch(ArgumentException){}
+                try{using(var p=Process.GetProcessById(process))if(!p.WaitForExit(10000))throw new IOException("Close the uninstaller and retry.");}catch(ArgumentException){}
                 return Remove(args[1],quiet);
             }
             if(Path.GetFileName(self).Equals("Uninstall.exe",StringComparison.OrdinalIgnoreCase)) {
@@ -260,6 +350,12 @@ static class Setup
                 File.Copy(self,worker);
                 Process.Start(new ProcessStartInfo(worker,"--remove-worker \""+root+"\" "+Process.GetCurrentProcess().Id+(quiet?" --quiet":"")){UseShellExecute=false,CreateNoWindow=true});
                 return 0;
+            }
+            if(args.Length>=2&&args[0]=="--uninstall-directory") {
+                if(args.Skip(2).Any(x=>x!="--quiet"))throw new ArgumentException("Unrecognized recovery argument.");
+                string root=Canonical(args[1]);
+                if(!quiet&&MessageBox.Show("Remove the owned Neuraflux installation from "+root+"?","Neuraflux recovery",MessageBoxButtons.YesNo,MessageBoxIcon.Question)!=DialogResult.Yes)return 0;
+                return Remove(root,quiet);
             }
             string destination=DefaultRoot;
             bool test=false;

@@ -25,7 +25,7 @@ Uninstall using Windows Installed Apps or the installed `Uninstall.exe`. Close
 the UI before uninstalling. Setup never merges into an existing installation
 directory. Each release has its own directory; remove old versions when no
 longer needed. Uninstaller removes the files listed by its installation manifest
-and leaves unknown files alone. Keep GGUF models and conversation exports
+and leaves unknown files alone. If a running/locked file prevents uninstall, close the application and retry; the retry entry point and manifest are retained. For recovery from a partial removal, run the original Setup with `--uninstall-directory "<installation directory>"`. Keep GGUF models and conversation exports
 outside the installation directory. The binary is unsigned; SmartScreen may
 display a reputation warning. Verify its origin and checksum independently;
 do not disable operating-system protection.
@@ -52,7 +52,7 @@ qualified on Linux. No model is included.
   already present. Launch without installing by running `neuraflux-launch`.
   Run the installed copy of `uninstall-neuraflux.sh` to remove it. The private
   install refuses to overwrite an existing destination and preserves unknown
-  files during removal.
+  files during removal. Menu-entry collisions or copy errors roll back the owned files; a different XDG_DATA_HOME during uninstall does not remove another entry. If removal is interrupted, recover with the original unpacked bundle: `uninstall-neuraflux.sh --directory "<installation directory>"`.
 
 Linux package availability requires a passing Ubuntu package-build and
 installed-app smoke test. Other Linux distributions, ARM and GPU Linux support
