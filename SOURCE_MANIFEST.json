@@ -2,7 +2,7 @@
   ".gitignore": "5a079de964ad033ed3554720e2fe8318f8e660be600a874d9252f73802ffdabe",
   "LICENSE": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
   "NOTICE": "db3fab04c4b47cdf8b5e1aa70dc8b8788d63f279337b62c2e417b81a4abc9ca9",
-  "README.md": "09e181d089301ecd240b85995dcf1099f3ddbbce4229d8428c90482e9996adc3",
+  "README.md": "534dea9bec58ebb32b6da671988afdc64957eeee2d77f605bc0bf7478e0b7f2a",
   "backend/inference_engine/__init__.py": "bf0ddd9cfb3b25b890e4799156a5324a82ac289b0580ceab08ccf8e3da15490c",
   "backend/inference_engine/adapter_gguf.py": "380b45ee2cc43a65ea5bc9322fe92f9bb7584bc04a347e396ae3544ae619ffb7",
   "backend/inference_engine/aligned_q4_cuda.py": "daaf2e2fcf8b0e4acd6935270afaeccf2660e221bb77c976e74e8fe2d0be3bc5",
@@ -28,6 +28,6 @@
   "backend/inference_engine/test_standalone.py": "28b02cd2f4a0d4929166ef3936aa255c7274619d5b2cba345b63d073e500e398",
   "backend/inference_engine/token_graph_cuda.py": "a08fa61d06ba62216a6ea11a155971c1055253cbafb35bde559e3d189a0ce20e",
   "backend/inference_engine/warp_cuda.py": "5f19098a04c77c017d7008804796947f26041e76bbb2d3828739ffd919d02d3e",
-  "pyproject.toml": "b14b6b61a3558e4d67a84adaf0a1daa33cfb69c30c14a79863a04b427dc9efa4",
+  "pyproject.toml": "df5674bd456a40cc12e81188dbe7a9b7adb1ab30c82155f8c40bb761e8f86c6c",
   "scripts/build_neuraflux_standalone.py": "887a43281bcc7a8f2f2b27f1027f4d9364deaa5bdbad4f9e450e02d2625eec6c"
 }

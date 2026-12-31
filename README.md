@@ -18,15 +18,16 @@ Research on a laptop with an RTX 2050 (4 GiB VRAM), Intel i5-11400H and 24 GiB a
 
 | Demonstration | Measured result |
 | --- | --- |
+| Yi 34B Q4 (19.47 GB) | Real trained first/last-layer LoRA adapter served on 4 GiB VRAM. All top-1 matches on reference positions; maximum logit difference 7.63e-6. |
 | OpenLLaMA 13B Q8 (13.83 GB) | Real trained first/last-layer LoRA adapter served by Neuraflux. Exact top-1 across the two reference positions; maximum logit difference 1.24e-5. |
 | Mistral 7B Q8 | Loaded and served across GPU, RAM and disk. |
 | TinyLlama Q4 | Local GPU inference and controlled exact-output experiments. |
 
-The companion NeuraVium research integration has separately demonstrated real LoRA optimization on 3B, 7B and 13B models, including full backward traversals. These are bounded technical pilots, not an assertion of training quality on every workload or general superiority over llama.cpp. This first public preview is the inference runtime; the experimental training integration is not bundled yet.
+The companion NeuraVium research integration has separately demonstrated real LoRA optimization on 3B, 7B, 13B and 34B models, including full backward traversals. These are bounded technical pilots, not an assertion of training quality on every workload or general superiority over llama.cpp. This first public preview is the inference runtime; the experimental training integration is not bundled yet.
 
 ## Quick start
 
-Python 3.11+ and NumPy are required. The CUDA path currently uses the Windows NVIDIA driver and an externally supplied compatible NVRTC runtime; no NVIDIA redistributables are bundled.
+Python 3.15+ (3.15.3 stable recommended) and NumPy 2.6+ are required. The CUDA path currently uses the Windows NVIDIA driver and an externally supplied compatible NVRTC runtime; no NVIDIA redistributables are bundled.
 
 ```bash
 pip install .
