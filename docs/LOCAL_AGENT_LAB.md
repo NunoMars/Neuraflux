@@ -24,13 +24,13 @@ The last command requires an existing **desktop-private** engine, not merely a b
 - Model calls are loopback-only, authenticated using existing private session HMAC; no proxy or redirect. No file contents or summary persisted by this module; the host application should offer private/ephemeral session policy and clearly explain any opt-in history.
 - Max output 128 tokens; engine may reject a prompt that exceeds its loaded context. Existing text tokenizer compatibility still applies.
 
-## Native UI next
+## Native Studio preview
 
-1. Add "Assistant local" navigation, folder picker and scope badge. No implicit home directory scan.
-2. Provide filename search, clear list of candidate files, a preview, checkbox list and one explicit "Read selected files and analyse locally" confirmation. No complex engine parameters.
-3. Reuse the current authenticated desktop session on a worker thread and show answer as non-executable text, with sources and model-context failure state. No model-selected files, hidden browsing, shell or external communications.
-4. Any future write/OS action requires a separate capability implementation, a preview of the specific effect and explicit human confirmation. Remain read-only by default.
-
+- Click **Local assistant (preview)** on the left sidebar. A separate modal window shows the explicit folder scope and supports filename search, multi-selection of one to three exact files, optional single-file preview and a question.
+- Confirm the exact relative filenames before the model call. No automatic document search or model-selected tools. The selected files are freshly read on confirmation; only relative names and selected text are sent to the already-running authenticated private loopback session.
+- The model token context is enforced by the engine before inference; output budget is automatically capped to the loaded context and reduced for large file-backed models. The worker does not send a cache_session or call the chat transcript/journal path. Failure messages exclude raw model/transport errors and source contents.
+- While analysis runs, the main chat, history operations, model controls and additional assistant calls are blocked. Results are routed to the original assistant request and model session only; stale events are ignored. Closing/stopping the engine discards the result. The preview is ephemeral; it is not saved even when normal chat history is enabled.
+- Any future write/OS action requires a separate capability implementation, a preview of the specific effect and explicit human confirmation. Remain read-only by default.
 ## Evidence
 
-Run `python -m unittest inference_engine.test_local_agent -v`. The prototype tests policy, explicit consent, actual Windows opened-handle read, CLI entry point, and mocked local-model request. Real NTFS hardlink/junction tests skip when sandbox restrictions prevent creating fixture links; policy branches are separately tested using synthetic attributes. No inference benchmark or live model test was performed.
+Run `python -m unittest inference_engine.test_local_agent -v`. The prototype tests policy, explicit consent, actual Windows opened-handle read, CLI entry point, and mocked local-model request. Real NTFS hardlink/junction tests skip when sandbox restrictions prevent creating fixture links; policy branches are separately tested using synthetic attributes. Native Tk tests also exercise folder selection, exact filenames, preview, confirmation refusal, authenticated request payload, busy isolation, stale-event refusal, unavailable model, binary rejection, zipapp module presence and no journal persistence even with history enabled. No inference benchmark or live model test was performed.

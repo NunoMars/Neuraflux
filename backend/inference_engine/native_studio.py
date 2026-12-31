@@ -21,6 +21,7 @@ class NativeStudio:
         self.root=root;self.events=queue.Queue();self.proc=None;self.token=None;self.port=None;self.info=None;self.profile=None
         self.session=0;self.loading=False;self.preparing=False;self.busy=False;self.cancel_prepare=None;self.started_at=None;self.turns=[];self.last_error="";self.closed=False;self.auto_retry=False;self.health_inflight=False;self.last_health_check=0.0
         self.request_mode=MODES[0];self.request_sha=""
+        self.local_agent_window=None;self.local_agent_request=None
         self.update_busy=False;self.available_update=None;self.downloaded_update=None;self.update_status=tk.StringVar(root,value="Updates")
         self.project_filter=tk.StringVar(root,value="All chats");self.project_ids={"All chats":None,"Unassigned":None};self.chat_rows=[];self.sidebar_refreshing=False;self.model_panel_open=True
         self.history_id=session_id();self.cache_session=session_id();self.journal=None;self.redis_url=os.environ.get("NEURAFLUX_REDIS_URL","");self.relay_busy=False
@@ -67,6 +68,7 @@ class NativeStudio:
         self.chat_move=ttk.Button(nav,text="Move to project filter",command=self.move_current);self.chat_move.grid(row=6,column=0,sticky="ew",pady=3)
         self.chat_delete=ttk.Button(nav,text="Delete saved chat",command=self.delete_current);self.chat_delete.grid(row=7,column=0,sticky="ew",pady=3)
         ttk.Label(nav,text="Projects organize chats; no shared context.",style="Muted.TLabel",wraplength=180).grid(row=8,column=0,sticky="w",pady=(8,0))
+        self.local_agent_button=ttk.Button(nav,text="Local assistant (preview)",command=self.open_local_agent);self.local_agent_button.grid(row=9,column=0,sticky="ew",pady=(8,0))
         side=ttk.Frame(shell,style="Panel.TFrame",padding=15);self.model_panel=side;side.grid(row=1,column=2,sticky="nse",padx=(10,0));side.columnconfigure(0,weight=1)
         def label(row,text=None,var=None,style="Muted.TLabel",**kw):ttk.Label(side,text=text,textvariable=var,style=style,wraplength=275,**kw).grid(row=row,column=0,sticky="ew",pady=3)
         label(0,"01 / LOCAL MODEL",style="Accent.TLabel");label(1,var=self.model_title,style="Panel.TLabel",font=("TkDefaultFont",13,"bold"))
@@ -116,7 +118,7 @@ class NativeStudio:
         if self.advanced_open:self.advanced.grid();self.advanced_button.configure(text="Advanced settings ▾")
         else:self.advanced.grid_remove();self.advanced_button.configure(text="Advanced settings ▸")
     def choose_model(self):
-        if self.preparing or self.proc is not None:return
+        if self.busy or self.preparing or self.proc is not None:return
         f=filedialog.askopenfilename(title="Choose GGUF model",filetypes=[("GGUF language model","*.gguf"),("All files","*")])
         if f:
             if self.model.get()!=f and self.model.get():self.sha.set("")
@@ -126,16 +128,57 @@ class NativeStudio:
         if f:self.nvrtc.set(f)
     def _buttons(self):
         running=self.proc is not None and self.proc.poll() is None;blocked=running or self.preparing or self.loading;ready=self.info is not None and running and not self.loading
-        self.select_button.configure(state="disabled" if blocked else "normal");self.start_button.configure(state="disabled" if blocked or not self.model.get() else "normal");self.stop_button.configure(state="normal" if blocked else "disabled")
+        self.select_button.configure(state="disabled" if blocked else "normal");self.start_button.configure(state="disabled" if blocked or not self.model.get() else "normal");self.stop_button.configure(state="normal" if blocked and self.local_agent_request is None else "disabled")
+        self.local_agent_button.configure(state="disabled" if self.busy or self.preparing or self.loading else "normal")
         self.manual_check.configure(state="disabled" if blocked else "normal")
         for i,w in enumerate(self.adv_fields):w.configure(state="normal" if not blocked and (i==0 or self.manual.get()) and not (sys.platform!="win32" and i in (3,5)) else "disabled")
         self.backend_box.configure(state="readonly" if not blocked and self.manual.get() else "disabled");self.nvrtc_btn.configure(state="normal" if not blocked and self.manual.get() and sys.platform=="win32" else "disabled")
         for w in (self.copy_url,self.copy_token,self.browser_button):w.configure(state="normal" if ready else "disabled")
         self.send_button.configure(state="normal" if ready and not self.busy else "disabled");self.mode_box.configure(state="readonly" if not self.busy else "disabled");self.max_entry.configure(state="normal" if not self.busy else "disabled")
-        for w in (self.new_button,self.open_button,self.save_button,self.history_button,self.history_check,self.sidebar_new,self.project_new,self.chat_rename,self.chat_move,self.chat_delete,self.chat_list):w.configure(state="disabled" if self.busy else "normal")
+        for w in (self.new_button,self.open_button,self.save_button,self.history_button,self.history_check,self.sidebar_new,self.project_new,self.chat_rename,self.chat_move,self.chat_delete,self.chat_list,self.project_box):w.configure(state="disabled" if self.busy else ("readonly" if w is self.project_box else "normal"))
+        if self.local_agent_window is not None:self.local_agent_window.buttons()
+
+    def local_agent_ready(self):
+        return not self.busy and not self.loading and not self.preparing and self.info is not None and self.proc is not None and self.proc.poll() is None and self.port is not None and self.token is not None
+
+    def open_local_agent(self):
+        if self.busy or self.preparing or self.loading:return
+        if self.local_agent_window is not None:
+            self.local_agent_window.window.lift();return
+        from .local_agent_dialog import LocalAssistantDialog
+        self.local_agent_window=LocalAssistantDialog(self)
+
+    def start_local_agent(self,dialog,workspace,files,question):
+        if dialog is not self.local_agent_window or not self.local_agent_ready():return
+        from .local_agent import ScopeError
+        marker=object();self.local_agent_request=marker;self.busy=True
+        session=self.session;port=self.port;token=self.token;context=self.info["context"]
+        timeout=self.info["deadline_s"]+30
+        output_limit=8 if self.info.get("placement",{}).get("disk_weights",0)>=8*1024**3 else 64
+        self._buttons();dialog.set_pending(True)
+        def run():
+            try:
+                result=workspace.summarize(files,question,port,token,allow_read=True,allow_local_model=True,context=context,max_output=output_limit,timeout=timeout)
+                self.events.put(("assistant_result",session,marker,result))
+            except Exception as exc:
+                message=str(exc) if isinstance(exc,ScopeError) else "Local analysis refused. Check loaded context, tokenizer and engine readiness."
+                status=getattr(exc,"status",None)
+                self.events.put(("assistant_error",session,marker,message,not isinstance(exc,ScopeError) and status in (None,401,403,503)))
+        threading.Thread(target=run,daemon=True).start()
+
+    def _abort_local_agent(self,message):
+        if self.local_agent_request is None:return
+        self.local_agent_request=None;self.busy=False
+        if self.local_agent_window is not None:self.local_agent_window.finish(message=message)
+
+    def _complete_local_agent(self,marker,result=None,message=None):
+        if self.local_agent_request is None or marker is not self.local_agent_request:return
+        self.local_agent_request=None;self.busy=False
+        self._buttons()
+        if self.local_agent_window is not None:self.local_agent_window.finish(result,message)
 
     def prepare_load(self):
-        if self.preparing or self.proc is not None or not self.model.get():return
+        if self.busy or self.preparing or self.proc is not None or not self.model.get():return
         path=Path(self.model.get());expected=self.sha.get().strip().lower()
         if expected and not re.fullmatch(r"[0-9a-f]{64}",expected):self.notice.set("Expected SHA-256 must contain exactly 64 hexadecimal digits.");return
         try:manual=AutoProfile(int(self.context.get()),int(self.ram.get()),int(self.gpu.get()),self.nvrtc.get().strip(),self.backend.get(),int(self.deadline.get()),"Manual hardware override") if self.manual.get() else None
@@ -194,7 +237,8 @@ class NativeStudio:
         self.session+=1
         if self.cancel_prepare:self.cancel_prepare.set()
         self.preparing=False;self.loading=False
-        if self.busy:self._add("error","Generation canceled: engine stopped.",self.request_mode,self.request_sha)
+        if self.local_agent_request is not None:self._abort_local_agent("Local analysis stopped; no result retained.")
+        elif self.busy:self._add("error","Generation canceled: engine stopped.",self.request_mode,self.request_sha)
         child=self.proc;self.proc=None
         if child is not None and child.poll() is None:
             # Parent-owned stdin EOF signals the real Python child even when
@@ -251,7 +295,7 @@ class NativeStudio:
         except Exception:self.history_status.set("Saved conversation invalid")
 
     def new_project(self):
-        if self.journal is None:return
+        if self.journal is None or self.busy:return
         name=simpledialog.askstring("New project","Project name (local only)",parent=self.root)
         if name is None:return
         try:self.journal.create_project(name);self.refresh_sidebar();self.project_filter.set(name.strip());self.refresh_sidebar()
@@ -277,7 +321,7 @@ class NativeStudio:
         except Exception:self.history_status.set("Local deletion failed")
 
     def update_action(self):
-        if self.update_busy:return
+        if self.update_busy or self.local_agent_request is not None:return
         if self.downloaded_update is not None:
             if self.busy or self.loading or self.preparing or self.proc is not None:
                 self.notice.set("Stop the current model before opening the verified installer.");return
@@ -314,6 +358,7 @@ class NativeStudio:
                 threading.Thread(target=project,daemon=True).start()
         except Exception:self.history_status.set("Local history NOT saved; export transcript")
     def toggle_history(self):
+        if self.busy:return
         # Never backfill the private portion of a conversation automatically.
         self.history_id=session_id()
         if self.remember.get():
@@ -351,7 +396,7 @@ class NativeStudio:
         ttk.Button(window,text="Delete saved local chat",command=delete).pack(pady=5)
         box.bind("<Double-Button-1>",lambda event:resume())
     def send(self):
-        if self.busy or self.info is None or self.proc is None:return
+        if self.busy or self.local_agent_window is not None or self.info is None or self.proc is None:return
         if len(self.turns)>HISTORY_LIMIT-2:self.notice.set("Conversation is full. Save it and start a new chat.");return
         value=self.prompt.get("1.0","end-1c");mode=self.mode.get();sha=self.info["model_sha256"]
         notices=[]
@@ -402,16 +447,23 @@ class NativeStudio:
                     if self.loading and self.profile and self.profile.gpu_mib and not self.manual.get() and not self.auto_retry and any(word in self.last_error.lower() for word in ("cuda","nvrtc","gpu")):
                         self.auto_retry=True;profile=replace(self.profile,gpu_mib=0,nvrtc="",nvrtc_pins=None,note=f"Automatic CUDA admission failed ({self.last_error}); retried once with CPU/RAM/file-backed mode.");self._start_engine(self.model.get(),self.sha.get(),profile);continue
                     self.loading=False
-                    if self.busy:self._add("error","Engine exited before the response completed.",self.request_mode,self.request_sha)
+                    if self.local_agent_request is not None:self._abort_local_agent("Local engine exited; no result retained.")
+                    elif self.busy:self._add("error","Engine exited before the response completed.",self.request_mode,self.request_sha)
                     self._idle(f"Engine exited (code {data[0]}). {self.last_error or 'Check RAM, model compatibility or hardware setup.'}")
                 elif kind=="health":
                     self.health_inflight=False
                     if data[0]==503 and self.info is not None:
                         self.stop();self.notice.set("Local engine faulted; restart to restore readiness.")
+                elif kind=="assistant_result":
+                    if self.proc is not None and self.proc.poll() is None:self._complete_local_agent(data[0],result=data[1])
+                elif kind=="assistant_error":
+                    if data[0] is not self.local_agent_request:continue
+                    self._complete_local_agent(data[0],message=data[1])
+                    if data[2]:self.stop()
                 elif kind=="result":
-                    if self.busy and self.proc is not None and self.proc.poll() is None:self._generation_done(data[0])
+                    if self.busy and self.local_agent_request is None and self.proc is not None and self.proc.poll() is None:self._generation_done(data[0])
                 elif kind=="request_error":
-                    if not self.busy:continue
+                    if not self.busy or self.local_agent_request is not None:continue
                     self._add("error",data[0],self.request_mode,self.request_sha);self._clear_metrics();self._finish_request()
                     if data[1] in (401,403,503,None):
                         self.stop();self.notice.set(data[0]+" · Engine stopped; restart to restore readiness.")
