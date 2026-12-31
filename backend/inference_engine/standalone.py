@@ -509,7 +509,20 @@ class LocalServer(HTTPServer):
         self.desktop_private=desktop_private
         self.private_nonces={}
         from .exchange_journal import session_id
-        self.journal=journal;self.redis_url=redis_url;self.history_id=session_id()
+        self.journal=journal;self.redis_url=redis_url;self.history_id=session_id();self.projection_lock=threading.Lock()
+
+    def enqueue_projection(self):
+        if not self.redis_url or not self.projection_lock.acquire(blocking=False):return
+        def relay():
+            from .exchange_journal import redis_client,flush
+            client=None
+            try:
+                client=redis_client(self.redis_url);flush(self.journal,client)
+            except Exception:pass  # SQLite retains pending events; next exchange retries.
+            finally:
+                if client is not None:client.close()
+                self.projection_lock.release()
+        threading.Thread(target=relay,daemon=True).start()
 
     def get_request(self):
         sock, address = super().get_request()
@@ -625,9 +638,9 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     if self.server.redis_url:
                         from .exchange_journal import redis_client
-                        client=redis_client(self.server.redis_url);events,source=self.server.journal.recent_cached(client)
-                    else:events=self.server.journal.recent(5)
-                except Exception:events=self.server.journal.recent(5)
+                        client=redis_client(self.server.redis_url);events,source=self.server.journal.recent_cached(client,kind="exchange")
+                    else:events=self.server.journal.recent(5,kind="exchange")
+                except Exception:events=self.server.journal.recent(5,kind="exchange")
                 finally:
                     if client is not None:client.close()
                 while len(json.dumps(events,ensure_ascii=True).encode())>1024*1024:events.pop(0)
@@ -695,13 +708,7 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception:recorded=False
                 result=dict(result,history_recorded=recorded)
                 if recorded and self.server.redis_url:
-                    from .exchange_journal import redis_client,flush
-                    client=None
-                    try:
-                        client=redis_client(self.server.redis_url);flush(self.server.journal,client);result["redis_projection"]="pending" if self.server.journal.pending(1)[1] else "updated"
-                    except Exception:result["redis_projection"]="pending"
-                    finally:
-                        if client is not None:client.close()
+                    self.server.enqueue_projection();result["redis_projection"]="queued"
             self.reply(200, result)
 
     def do_OPTIONS(self):
@@ -786,7 +793,7 @@ def main(argv=None):
                 print(json.dumps(runtime.generate_text(payload) if args.text is not None else runtime.generate(payload), allow_nan=False))
             else:
                 from .exchange_journal import Journal
-                history_path=os.environ.get("NEURAFLUX_API_HISTORY_DB", "")
+                history_path="" if args.desktop_ready else os.environ.get("NEURAFLUX_API_HISTORY_DB", "")
                 journal=Journal(history_path) if history_path else None
                 with LocalServer(args.port, runtime, token, gui=args.gui, desktop_private=args.desktop_ready,journal=journal,redis_url=os.environ.get("NEURAFLUX_REDIS_URL", "")) as server:
                     actual_port=server.server_address[1]

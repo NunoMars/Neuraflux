@@ -149,6 +149,7 @@ class NativeStudio:
         self.notice.set(profile.note);self.connection.set("● Loading engine");self.progress.configure(mode="indeterminate");self.progress.start(12);self.progress_text.set("Loading model");self.started_at=time.perf_counter()
         try:
             cmd=launch_command(path,digest,profile.context,profile.ram_mib,profile.gpu_mib,profile.nvrtc,backend=profile.backend,port=0,deadline_s=profile.deadline_s,desktop_private=True,pins=getattr(profile,"nvrtc_pins",None));token=secrets.token_urlsafe(32);env=dict(os.environ,NEURAFLUX_API_TOKEN=token);flags=getattr(subprocess,"CREATE_NO_WINDOW",0) if sys.platform=="win32" else 0
+            env.pop("NEURAFLUX_API_HISTORY_DB",None);env.pop("NEURAFLUX_REDIS_URL",None)
             child=subprocess.Popen(cmd,env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,encoding="utf-8",errors="replace",creationflags=flags)
         except Exception as exc:self.loading=False;self._idle(f"Cannot start engine: {exc}");return
         self.proc=child;self.port=None;self.token=token;session=self.session;self._buttons()

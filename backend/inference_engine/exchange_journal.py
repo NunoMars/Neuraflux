@@ -66,6 +66,7 @@ class Journal:
         if self.path.is_symlink() or self.path.parent.is_symlink():
             raise ValueError("History path cannot be a symbolic link")
         self.lock = self.path.with_name(self.path.name + ".lock")
+        self.projection_lock=self.path.with_name(self.path.name+".projection.lock")
 
     @contextlib.contextmanager
     def _db(self, write=False):
@@ -87,6 +88,7 @@ class Journal:
                 db.execute("INSERT INTO meta VALUES (?)", (session_id(),))
                 db.commit()
             db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("CREATE TABLE IF NOT EXISTS deleted (conversation TEXT PRIMARY KEY)")
             yield db
             if write:
                 db.commit()
@@ -102,6 +104,7 @@ class Journal:
         if len(body.encode("utf-8")) > MAX_EVENT:
             raise ValueError("History event exceeds its limit")
         with self._db(write=True) as db:
+            if db.execute("SELECT 1 FROM deleted WHERE conversation=?",(conversation,)).fetchone():raise ValueError("Conversation has been deleted")
             row = db.execute("INSERT INTO events(conversation,kind,payload,created,pending) VALUES (?,?,?,?,?)",
                              (conversation,kind,body,time.time_ns()//1_000_000,int(project)))
             return row.lastrowid
@@ -124,22 +127,23 @@ class Journal:
 
     def delete_conversation(self, conversation):
         if not isinstance(conversation,str) or not ID.fullmatch(conversation):raise ValueError("Invalid conversation")
-        with self._db(write=True) as db:
+        with _locked(self.projection_lock), self._db(write=True) as db:
+            db.execute("INSERT OR IGNORE INTO deleted VALUES (?)",(conversation,))
             count=db.execute("DELETE FROM events WHERE conversation=?",(conversation,)).rowcount
             db.commit();db.execute("VACUUM")
             return count
 
-    def recent(self, limit=20):
+    def recent(self, limit=20, kind=None):
         if type(limit) is not int or not 1<=limit<=20:raise ValueError("Invalid history limit")
         with self._db() as db:
             return [dict(seq=r[0],conversation=r[1],kind=r[2],payload=json.loads(r[3]),created_ms=r[4])
-                    for r in reversed(db.execute("SELECT seq,conversation,kind,payload,created FROM events ORDER BY seq DESC LIMIT ?",(limit,)).fetchall())]
+                    for r in reversed(db.execute("SELECT seq,conversation,kind,payload,created FROM events WHERE (? IS NULL OR kind=?) ORDER BY seq DESC LIMIT ?",(kind,kind,limit)).fetchall())]
 
-    def recent_cached(self, client, limit=5):
+    def recent_cached(self, client, limit=5, kind=None):
         """Use only cache entries matching the canonical SQLite events exactly.
         A stale, missing, reordered, corrupted or unreachable cache is a miss.
         """
-        events=self.recent(limit)
+        events=self.recent(limit,kind)
         if not events:return events,"sqlite"
         namespace,_=self.pending(0)
         expected=[json.dumps(event,ensure_ascii=False,separators=(",", ":")) for event in events]
@@ -158,6 +162,9 @@ class Journal:
             rows=db.execute("SELECT seq,conversation,kind,payload,created FROM events WHERE pending=1 ORDER BY seq LIMIT ?",(limit,)).fetchall()
             return namespace,rows
 
+    def is_pending(self, seq):
+        with self._db() as db:return db.execute("SELECT 1 FROM events WHERE seq=? AND pending=1",(seq,)).fetchone() is not None
+
     def mark_sent(self, seq):
         with self._db(write=True) as db:
             db.execute("UPDATE events SET pending=0 WHERE seq=?",(seq,))
@@ -165,14 +172,20 @@ class Journal:
 
 def redis_client(url):
     parsed=urlsplit(url)
-    if parsed.scheme!="redis" or parsed.hostname not in ("127.0.0.1","::1") or parsed.query or parsed.fragment:
-        raise ValueError("Redis projection requires an explicit local loopback redis:// URL")
+    if parsed.scheme!="redis" or parsed.hostname not in ("127.0.0.1","::1") or parsed.query or parsed.fragment or not parsed.username or not parsed.password:
+        raise ValueError("Redis projection requires loopback and explicit ACL username/password")
     try:
         import redis
         from redis.retry import Retry
         from redis.backoff import NoBackoff
     except ImportError as exc:
         raise RuntimeError("Install the optional neuraflux[redis] extra") from exc
+    probe=redis.Redis(host=parsed.hostname,port=parsed.port or 6379,socket_timeout=1,socket_connect_timeout=1,retry=Retry(NoBackoff(),0))
+    try:
+        try:probe.ping()
+        except redis.exceptions.AuthenticationError:pass
+        else:raise ValueError("Redis must refuse unauthenticated connections before storing exchanges")
+    finally:probe.close()
     return redis.Redis.from_url(url,decode_responses=True,socket_timeout=1,socket_connect_timeout=1,retry=Retry(NoBackoff(),0))
 
 
@@ -201,7 +214,9 @@ def flush(journal, client):
     count=0
     for seq,conversation,kind,payload,created in rows:
         event=json.dumps(dict(seq=seq,conversation=conversation,kind=kind,payload=json.loads(payload),created_ms=created),ensure_ascii=False,separators=(",", ":"))
-        client.eval(PROJECT_SCRIPT,1,"neuraflux:exchanges:"+namespace,f"{seq}-0",event,STREAM_MAX,STREAM_TTL)
-        journal.mark_sent(seq)
-        count+=1
+        with _locked(journal.projection_lock):
+            if not journal.is_pending(seq):continue
+            client.eval(PROJECT_SCRIPT,1,"neuraflux:exchanges:"+namespace,f"{seq}-0",event,STREAM_MAX,STREAM_TTL)
+            journal.mark_sent(seq)
+            count+=1
     return count

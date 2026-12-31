@@ -81,8 +81,13 @@ class ChatContractTest(unittest.TestCase):
         with patch.dict(os.environ,{"NEURAFLUX_API_HISTORY_DB":str(path),"NEURAFLUX_REDIS_URL":url}):
             port=self.start(self.model,self.sha)
             result=local_api(port,TOKEN,"/v1/generate-text",{"text":"cache fixture","max_new_tokens":2})
-            self.assertTrue(result["history_recorded"]);self.assertEqual(result["redis_projection"],"updated")
-            data=local_api(port,TOKEN,"/v1/history");self.assertEqual(data["source"],"redis")
+            self.assertTrue(result["history_recorded"]);self.assertEqual(result["redis_projection"],"queued")
+            deadline=time.monotonic()+10
+            while True:
+                data=local_api(port,TOKEN,"/v1/history")
+                if data["source"]=="redis" or time.monotonic()>=deadline:break
+                time.sleep(.1)
+            self.assertEqual(data["source"],"redis")
             namespace,_=Journal(path).pending(0);key="neuraflux:exchanges:"+namespace
             client=redis_client(url)
             try:

@@ -62,6 +62,11 @@ class ExchangeJournalTest(unittest.TestCase):
         self.assertEqual(self.j.delete_conversation(self.a),1)
         self.assertEqual(self.j.turns(self.a),[]);self.assertEqual(self.j.turns(self.b),[{'text':'second'}])
         self.assertEqual(self.j.append(self.b,'turn',{'text':'third'}),3)
+        with self.assertRaises(ValueError):self.j.append(self.a,'turn',{'text':'must not resurrect'})
+
+    def test_api_kind_filter(self):
+        self.j.append(self.a,"turn",{"text":"desktop fixture"});self.j.append(self.b,"exchange",{"text":"api fixture"})
+        self.assertEqual([e["payload"]["text"] for e in self.j.recent(5,kind="exchange")],["api fixture"])
 
     def test_validation_and_size_reject(self):
         for ident,kind,payload in [('bad','turn',{}),(self.a,'bogus',{}),(self.a,'turn',{'text':'a'*140000})]:
