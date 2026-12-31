@@ -6,7 +6,7 @@ unset PYTHONHOME PYTHONPATH VIRTUAL_ENV NEURAFLUX_API_TOKEN
 export PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
 python="$here/runtime/bin/python3.15"
 if [ "${1-}" = "--smoke-test" ]; then
-    exec "$python" -I -B -c 'import numpy, tkinter, sqlite3, os; os.environ["NEURAFLUX_NO_HISTORY"]="1"; assert hasattr(sqlite3.Connection,"serialize"); from inference_engine.native_studio import NativeStudio; r=tkinter.Tk(); r.withdraw(); app=NativeStudio(r); r.update_idletasks(); assert app.logo_image.width()==512; r.destroy(); print("NEURAFLUX_PACKAGED_OK")'
+    exec "$python" -I -B -c 'import numpy, tkinter, sqlite3, redis, os; assert redis.__version__=="8.2.1"; os.environ["NEURAFLUX_NO_HISTORY"]="1"; assert hasattr(sqlite3.Connection,"serialize"); from inference_engine.native_studio import NativeStudio; r=tkinter.Tk(); r.withdraw(); app=NativeStudio(r); r.update_idletasks(); assert app.logo_image.width()==512; r.destroy(); print("NEURAFLUX_PACKAGED_OK")'
 fi
 if [ "$#" -ne 0 ]; then
     printf '%s\n' "No launcher arguments are supported." >&2; exit 2
