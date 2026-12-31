@@ -1,0 +1,2 @@
+# Preserve exact module bytes for the source hash manifest on every platform.
+* -text
