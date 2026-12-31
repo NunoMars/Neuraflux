@@ -1,0 +1,42 @@
+"""Build an offline, deterministic Python zip application from the same engine.
+
+No models, credentials, data, runtime binaries or third-party packages are bundled.
+NumPy is an external runtime dependency. Do not treat this as a signed release.
+"""
+import argparse
+import hashlib
+from pathlib import Path
+from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
+
+
+MODULES = (
+    "__init__.py", "runtime.py", "quant.py", "packed.py", "gguf.py",
+    "gguf_direct.py", "cuda.py", "quant_cuda.py", "warp_cuda.py", "resident_cuda.py",
+    "graph_cuda.py", "native_half_cuda.py", "aligned_q4_cuda.py", "token_graph_cuda.py", "bundle_graph_cuda.py", "spm_tokenizer.py", "adapter_gguf.py", "resident_adapter_cuda.py", "speculative.py", "q8_batch_cuda.py", "q8_batch_gguf.py", "alternating_disk_gguf.py", "standalone.py",
+)
+
+
+def build(output):
+    root = Path(__file__).resolve().parents[1] / "backend" / "inference_engine"
+    output = Path(output)
+    files = {f"inference_engine/{name}": (root / name).read_bytes() for name in MODULES}
+    files["__main__.py"] = b"from inference_engine.standalone import main\nraise SystemExit(main())\n"
+    with output.open("xb") as raw:
+        with ZipFile(raw, "w", compression=ZIP_DEFLATED, compresslevel=9) as archive:
+            for name, payload in sorted(files.items()):
+                info = ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
+                info.compress_type = ZIP_DEFLATED
+                info.external_attr = 0o644 << 16
+                archive.writestr(info, payload)
+    return hashlib.sha256(output.read_bytes()).hexdigest()
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("output", type=Path, help="new .pyz path; never overwritten")
+    args = p.parse_args()
+    print(build(args.output))
+
+
+if __name__ == "__main__":
+    main()

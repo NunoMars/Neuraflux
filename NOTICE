@@ -1,0 +1,4 @@
+Neuraflux
+Copyright 2026 Nuno Marcelino
+
+The project uses NumPy and optionally the NVIDIA driver and NVRTC as external runtime dependencies. The repository does not bundle them or model weights. GGUF/llama.cpp and Magnitude are referenced for interoperability and comparison, not included as source dependencies in this standalone export.
