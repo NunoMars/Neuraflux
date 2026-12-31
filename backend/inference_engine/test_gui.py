@@ -97,7 +97,7 @@ class GuiTest(unittest.TestCase):
         out=subprocess.run([sys.executable,str(ROOT/"scripts/build_neuraflux_standalone.py"),str(artifact)],capture_output=True,text=True,timeout=20)
         self.assertEqual(out.returncode,0,out.stderr)
         with ZipFile(artifact) as zip:
-            for name in ("gui/index.html","gui/app.js","gui/style.css","desktop_launcher.py","native_studio.py","auto_profile.py","conversation.py"):
+            for name in ("gui/index.html","gui/app.js","gui/style.css","gui/neuraflux-logo.png","gui/neuraflux-logo.svg","gui/neuraflux-logo.ico","gui/neuraflux-wordmark.svg","desktop_launcher.py","native_studio.py","auto_profile.py","conversation.py"):
                 self.assertIn("inference_engine/"+name,zip.namelist())
         self.start(entry=[sys.executable,str(artifact)])
         self.assertEqual(self.request("/gui/",token=None)[0],200)

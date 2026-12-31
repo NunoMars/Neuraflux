@@ -21,7 +21,7 @@ static class Launcher
             if (args.Length != 0 && !smoke) throw new ArgumentException("Unsupported argument.");
             if (smoke) python = Path.Combine(root, "runtime", "python.exe");
             var p = new ProcessStartInfo(python,
-                smoke ? "-I -B -c \"import numpy, tkinter; from inference_engine import desktop_launcher; r=tkinter.Tk(); r.withdraw(); r.destroy(); print('NEURAFLUX_PACKAGED_OK')\"" : "-I -B -m inference_engine.desktop_launcher");
+                smoke ? "-I -B -c \"import numpy, tkinter; from inference_engine.native_studio import NativeStudio; r=tkinter.Tk(); r.withdraw(); app=NativeStudio(r); r.update_idletasks(); assert app.logo_image.width()==512; r.destroy(); print('NEURAFLUX_PACKAGED_OK')\"" : "-I -B -m inference_engine.desktop_launcher");
             p.WorkingDirectory = root;
             p.UseShellExecute = false;
             p.CreateNoWindow = true;

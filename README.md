@@ -1,6 +1,14 @@
+<p align="center"><img src="backend/inference_engine/gui/neuraflux-logo.png" alt="Neuraflux logo" width="110"></p>
+
 # Neuraflux
 
 **Run models larger than your GPU. Use the whole machine, not just VRAM.**
+
+Open source · Apache-2.0 · native desktop chat · local API
+
+**[Download the desktop release](https://github.com/NunoMars/Neuraflux/releases)** · [Installation guide](docs/INSTALLERS.md) · [API](#local-api)
+
+Neuraflux Local Studio is designed around one action: select a supported GGUF and chat. The application discovers hardware and chooses conservative settings for you. No command line is required for the packaged app.
 
 Neuraflux is an experimental, independent local execution engine for GGUF language models. It allocates frozen quantized weights across GPU memory, system RAM and file-backed storage, and gives developers a direct CLI and authenticated local HTTP interface. No cloud API, no bundled model weights, no mandatory llama.cpp runtime.
 
@@ -23,9 +31,17 @@ Research on a laptop with an RTX 2050 (4 GiB VRAM), Intel i5-11400H and 24 GiB a
 | Mistral 7B Q8 | Loaded and served across GPU, RAM and disk. |
 | TinyLlama Q4 | Local GPU inference and controlled exact-output experiments. |
 
+On the same laptop, Native Studio 0.9.5 also completed a short real two-token TinyLlama Q4 test through the desktop GUI on the GPU: 571.16 MiB tracked GPU payload and 15.95 tokens/s for that request, with a pinned compatible NVRTC runtime. This is not a representative benchmark.
+
 The companion NeuraVium research integration has separately demonstrated real LoRA optimization on 3B, 7B, 13B and 34B models, including full backward traversals. These are bounded technical pilots, not an assertion of training quality on every workload or general superiority over llama.cpp. This first public preview is the inference runtime; the experimental training integration is not bundled yet.
 
-## Quick start
+## Install the desktop app
+
+- **Windows x64:** download the standalone `Setup.exe` and its SHA-256 from the release, then double-click to install for your user. Python, Tk and NumPy are bundled; no administrator or external Python install required. The installer is unsigned.
+- **Linux x86_64 (Ubuntu 24.04):** the release packaging supports a `.deb` and a portable archive; availability depends on the Ubuntu build and install checks. System GUI libraries remain required. See the [installation guide](docs/INSTALLERS.md) for precise support and removal instructions.
+- Model weights and optional NVIDIA runtimes are not bundled. Only download models and runtimes from sources you trust.
+
+## Quick start from source / CLI
 
 Python 3.15+ (3.15.3 stable recommended) and NumPy 2.6+ are required. The CUDA path currently uses the Windows NVIDIA driver and an externally supplied compatible NVRTC runtime; no NVIDIA redistributables are bundled.
 
@@ -107,4 +123,4 @@ Neuraflux is the execution runtime. NeuraVium is the separate adaptive orchestra
 
 ## License
 
-Apache License 2.0. Model weights and third-party runtimes remain subject to their own licenses. This repository does not redistribute those files.
+Apache License 2.0. Model weights and third-party runtimes remain subject to their own licenses. The source repository contains no model weights or third-party runtimes. Desktop installer bundles include CPython, Tk and NumPy under their respective licenses; NVIDIA runtimes and model weights are not bundled.

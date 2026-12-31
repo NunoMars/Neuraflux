@@ -20,7 +20,7 @@ def build(output):
     root = Path(__file__).resolve().parents[1] / "backend" / "inference_engine"
     output = Path(output)
     files = {f"inference_engine/{name}": (root / name).read_bytes() for name in MODULES}
-    files.update({f"inference_engine/gui/{name}": (root / "gui" / name).read_bytes() for name in ("index.html", "app.js", "style.css")})
+    files.update({f"inference_engine/gui/{name}": (root / "gui" / name).read_bytes() for name in ("index.html", "app.js", "style.css", "neuraflux-logo.png", "neuraflux-logo.svg", "neuraflux-logo.ico", "neuraflux-wordmark.svg")})
     files["__main__.py"] = b"from inference_engine.standalone import main\nraise SystemExit(main())\n"
     with output.open("xb") as raw:
         with ZipFile(raw, "w", compression=ZIP_DEFLATED, compresslevel=9) as archive:
