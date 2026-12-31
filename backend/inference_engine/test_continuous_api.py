@@ -17,7 +17,7 @@ from unittest.mock import patch
 from zipfile import ZipFile
 
 from .continuous_api import BatchRuntime,BatchServer,Broker,TEXT_PATH,CHAT_PATH
-from .continuous_batch import ContinuousScheduler
+from .continuous_batch import ContinuousScheduler,batch_fault_code
 from .standalone import MIB,available_ram,parser,validate_options,LocalEngine
 from .test_standalone import BACKEND,make_gguf
 
@@ -48,6 +48,12 @@ class BrokerContract(unittest.TestCase):
         self.assertEqual(broker.health()["outstanding_requests"],0)
         self.assertEqual(broker.health()["status"],"faulted")
         with self.assertRaises(RuntimeError):broker.enqueue({"tokens":[2],"max_new_tokens":1})
+
+    def test_fault_categories_do_not_echo_inputs(self):
+        self.assertEqual(batch_fault_code(MemoryError("CUDA physical reserve: fixture")), "gpu_reserve")
+        self.assertEqual(batch_fault_code(MemoryError("physical host reserve violated")), "host_reserve")
+        self.assertEqual(batch_fault_code(RuntimeError("CUDA driver error: private fixture")), "cuda_failure")
+        self.assertEqual(batch_fault_code(RuntimeError("private arbitrary user input")), "engine_failure")
 
     def test_wrong_owner_refused(self):
         broker=self.make_broker();broker.runtime.owner=-1

@@ -17,6 +17,24 @@ MAX_PENDING = 32
 MAX_ROWS = 4
 
 
+def batch_fault_code(exc):
+    """Bounded diagnostic category; never stringify prompts or arbitrary exception data."""
+    if isinstance(exc,MemoryError):
+        message=str(exc).lower()
+        if "cuda physical reserve" in message:return "gpu_reserve"
+        if "cuda payload cap" in message:return "gpu_budget"
+        if "physical host reserve" in message:return "host_reserve"
+        return "memory_budget"
+    if isinstance(exc,OSError):return "io_failure"
+    if isinstance(exc,ValueError):return "invalid_engine_state"
+    if isinstance(exc,RuntimeError):
+        message=str(exc).lower()
+        if "cuda" in message:return "cuda_failure"
+        if "prefetch" in message:return "prefetch_failure"
+        if "model changed" in message:return "model_changed"
+    return "engine_failure"
+
+
 class ContinuousQuantEngine(IndependentQuantEngine):
     """Fixed RAM reservation; only the validated CPU quantized path is enabled."""
     def __init__(self, *args, pending_limit=8, **kwargs):
@@ -134,6 +152,7 @@ class ContinuousScheduler:
         self.requests = {}
         self.closed = False
         self.failed = False
+        self.failure_code=None
         self.cursor = 0
         self.batch_count = 0
         self.rows_processed = 0
@@ -244,10 +263,11 @@ class ContinuousScheduler:
             live=len({r[0] for r in rows})
             self.max_active_seen=max(self.max_active_seen,live)
             self.multi_slot_steps+=int(live>1)
-        except Exception:
+        except Exception as exc:
             # Shared kernel failure is global, not an individual request
             # failure. Never continue from partially updated/poisoned KV.
             self.failed = True
+            self.failure_code=batch_fault_code(exc)
             for r in list(self.requests.values()):
                 events.append(self._finish(r, "engine_error"))
             return events

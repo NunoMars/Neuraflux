@@ -19,7 +19,7 @@ import threading
 import time
 from types import SimpleNamespace
 
-from .continuous_batch import ContinuousGGUF,ContinuousQ8GGUF,ContinuousPinnedGGUF,ContinuousScheduler
+from .continuous_batch import ContinuousGGUF,ContinuousQ8GGUF,ContinuousPinnedGGUF,ContinuousScheduler,batch_fault_code
 from .gguf import parse
 from .spm_tokenizer import SpmTokenizer
 from .chat_contract import (YI_TEMPLATE_ID,detect_template,encode_yi,
@@ -218,7 +218,7 @@ class Broker:
         self.loaded_at=getattr(runtime,"loaded_at",int(time.time()))
         self.cv=threading.Condition()
         self.jobs={};self.pending=deque()
-        self.stopped=False;self.faulted=False
+        self.stopped=False;self.faulted=False;self.fault_code=None
         self.stats=dict(batch_steps=0,scheduled_rows=0,logical_weight_read_bytes=0,
                         uncached_read_bytes=None,max_live_slots_observed=0,multi_slot_steps=0)
 
@@ -267,7 +267,7 @@ class Broker:
     def health(self):
         with self.cv:
             return dict(status="faulted" if self.faulted or self.stopped else "ready",
-                        mode="continuous_token_ids",slots=self.slots,
+                        mode="continuous_token_ids",slots=self.slots,fault_code=self.fault_code,
                         outstanding_requests=len(self.jobs),capacity=self.limit,
                         model_sha256=self.sha,pinned_host_bytes=self.pinned_host_bytes,text_enabled=self.text_enabled,
                         text_reason=self.text_reason,chat_template=self.chat_template,
@@ -331,7 +331,9 @@ class Broker:
                     runtime.guard()
                     events=scheduler.tick()
                     runtime.guard()
-                    if scheduler.failed:raise RuntimeError("shared batch kernel failed")
+                    if scheduler.failed:
+                        self.fault_code=scheduler.failure_code or "engine_failure"
+                        raise RuntimeError("shared batch kernel failed: "+self.fault_code)
                     with self.cv:
                         reader=getattr(runtime.engine,"direct_reader",None)
                         self.stats.update(batch_steps=scheduler.batch_count,scheduled_rows=scheduler.rows_processed,
@@ -354,8 +356,11 @@ class Broker:
                         # queue lock. A timeout racing decode is rechecked.
                         result=runtime.format_result(job)
                         with self.cv:self._finish_locked(job,"completed",result)
-        except BaseException:
-            self.close(faulted=True);raise
+        except BaseException as exc:
+            self.fault_code=self.fault_code or batch_fault_code(exc)
+            self.close(faulted=True)
+            if isinstance(exc,KeyboardInterrupt):raise
+            raise RuntimeError("continuous service fault: "+self.fault_code) from None
         finally:
             self.close()
 
@@ -422,7 +427,7 @@ class BatchHandler(BaseHTTPRequestHandler):
         if status=="completed":self.reply(200,result)
         elif status=="invalid":self.invalid()
         elif status=="timeout":self.reply(408,{"error":"request deadline exceeded"})
-        else:self.reply(503,{"error":"generation failed; restart required"})
+        else:self.reply(503,{"error":"generation failed; restart required","fault_code":self.server.broker.fault_code})
 
     def invalid(self):
         error={"message":"invalid or unsupported generation request","type":"invalid_request_error"} if self.path==CHAT_PATH else "invalid generation request"
