@@ -1,0 +1,29 @@
+name: Standalone CPU checks
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    env:
+      PYTHONPATH: backend
+      OPENBLAS_NUM_THREADS: "1"
+      OMP_NUM_THREADS: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: python -m pip install numpy
+      - name: Verify source hashes
+        run: python -c "import json, hashlib, pathlib; m=json.loads(pathlib.Path('SOURCE_MANIFEST.json').read_bytes()); assert all(hashlib.sha256(pathlib.Path(p).read_bytes()).hexdigest()==h for p,h in m.items())"
+      - name: Run standalone tests
+        run: python -m unittest inference_engine.test_standalone inference_engine.test_spm_tokenizer_contract
+      - name: Build offline zipapp
+        run: python scripts/build_neuraflux_standalone.py neuraflux.pyz
