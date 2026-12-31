@@ -3,7 +3,7 @@ No automatic execution, arbitrary repository URLs, credential use, or shell call
 Both GitHub's HTTPS asset digest and the published SHA-256 sidecar must match.
 """
 from dataclasses import dataclass
-import hashlib,json,os,platform,re,sys,tempfile,time
+import hashlib,json,os,platform,re,stat,sys,tempfile,threading,time
 from pathlib import Path
 from urllib.parse import urlsplit
 from urllib.request import Request,HTTPRedirectHandler,build_opener
@@ -102,11 +102,28 @@ def check_update(*,current=__version__,suffix=None,opener=_open):
 
 
 def verify_file(path,update):
-    path=Path(path)
-    if path.is_symlink() or not path.is_file() or path.name!=update.name or path.stat().st_size!=update.size:raise ValueError('update file identity or length differs')
+    path=Path(path).absolute()
+    info=path.lstat()
+    if (path.is_symlink() or getattr(info,"st_file_attributes",0)&0x400 or not stat.S_ISREG(info.st_mode)
+            or path.resolve(strict=True)!=path or path.name!=update.name or info.st_size!=update.size):
+        raise ValueError('update file identity or length differs')
     with path.open('rb') as f:h=hashlib.file_digest(f,'sha256').hexdigest()
     if h!=update.sha256:raise ValueError('update SHA-256 mismatch')
     return path
+
+
+def open_verified_installer(path,update):
+    """Explicit user-confirmed native installer handoff; no shell or URL execution."""
+    path=verify_file(path,update)
+    if os.name=="nt":
+        if not path.name.endswith("-windows-x64-Setup.exe"):raise ValueError("wrong platform installer")
+        os.startfile(str(path),"open")
+    else:
+        if not path.name.endswith("-ubuntu24.04-amd64.deb"):raise ValueError("wrong platform installer")
+        opener="/usr/bin/xdg-open"
+        if not Path(opener).is_file():raise OSError("system package opener is unavailable")
+        pid=os.posix_spawn(opener,[opener,str(path)],os.environ)
+        threading.Thread(target=os.waitpid,args=(pid,0),daemon=True).start()
 
 
 def download_update(update,directory,*,opener=_open):
@@ -116,7 +133,7 @@ def download_update(update,directory,*,opener=_open):
     side=_bounded(update.checksum_url,512,opener).decode('ascii').strip()
     if not re.fullmatch(re.escape(update.sha256)+r'\s+\*?'+re.escape(update.name),side):raise ValueError('published checksum differs from release digest')
     root=Path(directory).expanduser().absolute();root.mkdir(mode=0o700,parents=True,exist_ok=True)
-    if root.is_symlink():raise ValueError('update directory is a link')
+    if root.is_symlink() or root.resolve(strict=True)!=root or getattr(root.lstat(),'st_file_attributes',0)&0x400:raise ValueError('update directory is a link')
     target=root/update.name
     if target.exists() or target.is_symlink():return verify_file(target,update)
     fd,tmp=tempfile.mkstemp(prefix='.neuraflux-update-',suffix='.part',dir=root);tmp=Path(tmp);started=time.monotonic();h=hashlib.sha256();n=0

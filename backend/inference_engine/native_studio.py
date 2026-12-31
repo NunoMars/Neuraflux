@@ -12,7 +12,7 @@ from .desktop_launcher import LocalAPIError,parse_ready,launch_command,local_api
 from .conversation import MODES,HISTORY_LIMIT,HISTORY_BYTES,format_metric,make_payload,validate_history
 from .private_history import save_private_atomic
 from .exchange_journal import Journal, default_path, session_id, redis_client, flush
-from .updater import check_update,download_update,verify_file,update_directory
+from .updater import check_update,download_update,open_verified_installer,update_directory
 from . import __version__
 BG="#101720"; PANEL="#18232f"; INK="#edf3fa"; MUTED="#a5b4c6"; ACCENT="#7ce6ce"; BORDER="#33475b"; ERROR="#ffb0ac"
 
@@ -284,9 +284,7 @@ class NativeStudio:
             update,path=self.downloaded_update
             if not messagebox.askyesno("Install Neuraflux update?",f"Open verified {update.tag} installer? This is a new installation, not an overwrite. Windows Setup is unsigned; keep OS protections enabled. Your models and local history are outside the installation."):return
             try:
-                path=verify_file(path,update)
-                if os.name=="nt":subprocess.Popen([str(path)],shell=False)
-                else:subprocess.Popen(["xdg-open",str(path)],shell=False)
+                open_verified_installer(path,update)
                 self.notice.set("Verified installer opened. Complete installation in its own window.")
             except Exception:self.notice.set("Could not open verified installer; file retained in updates directory.")
             return

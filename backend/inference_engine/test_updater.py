@@ -1,7 +1,8 @@
-import hashlib,io,json,tempfile,unittest,tomllib
+import hashlib,io,json,os,tempfile,unittest,tomllib
+from unittest.mock import patch
 from pathlib import Path
 from inference_engine import __version__
-from inference_engine.updater import API,REPO,check_update,choose_release,download_update,verify_file,Update,ReleaseRedirect,platform_suffix
+from inference_engine.updater import API,REPO,check_update,choose_release,download_update,verify_file,open_verified_installer,Update,ReleaseRedirect,platform_suffix
 
 ASSET=b'synthetic package bytes only';SHA=hashlib.sha256(ASSET).hexdigest();TAG='v0.9.8';SUFFIX='windows-x64-Setup.exe';NAME='Neuraflux-0.9.8-'+SUFFIX;URL=f'https://github.com/{REPO}/releases/download/{TAG}/{NAME}'
 def release(tag=TAG,draft=False):
@@ -48,6 +49,16 @@ class UpdaterTest(unittest.TestCase):
         with self.assertRaises(ValueError):choose_release([bad],'0.9.7',SUFFIX)
         bad=release();bad['assets'][0]['digest']=None
         with self.assertRaises(ValueError):choose_release([bad],'0.9.7',SUFFIX)
+    @unittest.skipUnless(os.name=="nt","Windows native installer handoff")
+    def test_installer_handoff_exact_hash_and_no_shell(self):
+        u=choose_release([release()],'0.9.7',SUFFIX)
+        with tempfile.TemporaryDirectory() as td:
+            p=Path(td)/NAME;p.write_bytes(ASSET)
+            with patch("inference_engine.updater.os.startfile") as launch:
+                open_verified_installer(p,u);launch.assert_called_once_with(str(p.absolute()),"open")
+                p.write_bytes(b"x"*len(ASSET))
+                with self.assertRaises(ValueError):open_verified_installer(p,u)
+                self.assertEqual(launch.call_count,1)
     def test_metadata_limit(self):
         with self.assertRaises(ValueError):check_update(current='0.9.7',suffix=SUFFIX,opener=fake({API:b'a'*(2*1024**2+1)}))
 
