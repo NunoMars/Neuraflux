@@ -140,6 +140,11 @@ class GuiTest(unittest.TestCase):
         errors=[];completed=[];instances=[];history_path=Path(self.tmp.name)/"history.json";browser=[]
         def construct(root):
             ui=NativeStudio(root);instances.append(ui)
+            self.assertEqual(str(ui.prompt.cget("state")),"disabled")
+            self.assertIn("Choose a local",ui.model_gate_text.get())
+            self.assertFalse(ui.model_panel_open)
+            self.assertFalse(ui.spinner_label.grid_info())
+            self.assertTrue(ui.light_theme);ui.toggle_theme();self.assertFalse(ui.light_theme);ui.toggle_theme()
             window.after(100,choose)
             return ui
         def fail(exc):
@@ -157,16 +162,17 @@ class GuiTest(unittest.TestCase):
                     if not ui.preparing and not ui.loading:raise AssertionError(ui.notice.get())
                     window.after(100,wait_ready);return
                 self.assertEqual(ui.info["model_sha256"],self.sha);self.assertEqual(ui.info["context"],32);self.assertEqual(ui.info["gpu_budget_mib"],0)
-                self.assertTrue(ui.endpoint.get().startswith("http://127.0.0.1:"));self.assertEqual(str(ui.send_button.cget("state")),"normal")
+                self.assertTrue(ui.endpoint.get().startswith("http://127.0.0.1:"));self.assertEqual(str(ui.send_button.cget("state")),"normal");self.assertEqual(str(ui.prompt.cget("state")),"normal");self.assertIn("Ready",ui.model_gate_text.get())
                 # Actual independent API client works, invalid bearer fails.
                 self.assertEqual(local_api(ui.port,ui.token,"/health")["status"],"ready")
                 with self.assertRaisesRegex(RuntimeError,"HTTP 401"):local_api(ui.port,"invalid","/health")
-                ui.mode.set(MODES[1]);ui.max_tokens.set("2");ui.prompt.insert("1.0","Hello");ui.send_button.invoke();window.after(100,wait_response)
+                ui.mode.set(MODES[1]);ui.max_tokens.set("2");ui.prompt.insert("1.0","Hello");ui.send_button.invoke();self.assertTrue(ui.spinner_label.grid_info());self.assertEqual(str(ui.prompt.cget("state")),"disabled");window.after(100,wait_response)
             except BaseException as exc:fail(exc)
         def wait_response():
             try:
                 ui=instances[0]
                 if ui.busy:window.after(100,wait_response);return
+                self.assertFalse(ui.spinner_label.grid_info());self.assertEqual(str(ui.prompt.cget("state")),"normal")
                 self.assertEqual(ui.turns[-1]["role"],"assistant",ui.notice.get());self.assertNotEqual(ui.metrics["count"].get(),"—");self.assertEqual(ui.metrics["gpu"].get(),"Unavailable")
                 self.assertIn("NEURAFLUX",ui.transcript.get("1.0","end"));self.assertEqual(len(browser),0)
                 ui.mode.set(MODES[2]);ui.max_tokens.set("2");ui.prompt.insert("1.0","[1,2]");ui.send_button.invoke();window.after(100,wait_tokens)

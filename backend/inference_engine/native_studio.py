@@ -15,6 +15,7 @@ from .exchange_journal import Journal, default_path, session_id, redis_client, f
 from .updater import check_update,download_update,open_verified_installer,update_directory
 from . import __version__
 BG="#101720"; PANEL="#18232f"; INK="#edf3fa"; MUTED="#a5b4c6"; ACCENT="#7ce6ce"; BORDER="#33475b"; ERROR="#ffb0ac"
+LIGHT=("#fbfbfc","#f0f3f5","#18252e","#51616c","#087c6d","#d6dfe4","#a12727")
 
 class NativeStudio:
     def __init__(self,root):
@@ -23,7 +24,7 @@ class NativeStudio:
         self.request_mode=MODES[0];self.request_sha=""
         self.local_agent_window=None;self.local_agent_request=None
         self.update_busy=False;self.available_update=None;self.downloaded_update=None;self.update_status=tk.StringVar(root,value="Updates")
-        self.project_filter=tk.StringVar(root,value="All chats");self.project_ids={"All chats":None,"Unassigned":None};self.chat_rows=[];self.sidebar_refreshing=False;self.model_panel_open=True
+        self.project_filter=tk.StringVar(root,value="All chats");self.project_ids={"All chats":None,"Unassigned":None};self.chat_rows=[];self.sidebar_refreshing=False;self.model_panel_open=False;self.light_theme=True;self.spinner_frame=0
         self.history_id=session_id();self.cache_session=session_id();self.journal=None;self.redis_url=os.environ.get("NEURAFLUX_REDIS_URL","");self.relay_busy=False
         self.remember=tk.BooleanVar(root,value=os.environ.get("NEURAFLUX_NO_HISTORY")!="1");self.history_status=tk.StringVar(root,value="Local history off")
         if self.remember.get():
@@ -33,15 +34,33 @@ class NativeStudio:
         self.model=tk.StringVar(root);self.sha=tk.StringVar(root);self.context=tk.StringVar(root,value="512");self.ram=tk.StringVar(root,value="2048");self.gpu=tk.StringVar(root,value="0");self.nvrtc=tk.StringVar(root);self.backend=tk.StringVar(root,value="hybrid");self.deadline=tk.StringVar(root,value="120");self.manual=tk.BooleanVar(root,value=False)
         self.mode=tk.StringVar(root,value=MODES[0]);self.max_tokens=tk.StringVar(root,value="64");self.connection=tk.StringVar(root,value="● No model loaded");self.notice=tk.StringVar(root,value="Select a local GGUF. Hardware and safe defaults are chosen automatically.");self.config_text=tk.StringVar(root,value="Automatic · awaiting model");self.endpoint=tk.StringVar(root,value="Start a model to enable the local API");self.progress_text=tk.StringVar(root,value="Idle");self.model_title=tk.StringVar(root,value="No model selected")
         self.metrics={key:tk.StringVar(root,value="—") for key in ("rate","count","elapsed","ram","gpu")}
-        self._style();self._layout();self.refresh_sidebar();self._buttons();root.protocol("WM_DELETE_WINDOW",self.close);self.after_id=root.after(100,self.poll)
+        self._style();self._layout();self._apply_theme();self.refresh_sidebar();self._buttons();root.protocol("WM_DELETE_WINDOW",self.close);self.after_id=root.after(100,self.poll)
 
     def _style(self):
+        BG,PANEL,INK,MUTED,ACCENT,BORDER,ERROR=LIGHT if self.light_theme else (globals()["BG"],globals()["PANEL"],globals()["INK"],globals()["MUTED"],globals()["ACCENT"],globals()["BORDER"],globals()["ERROR"])
+        self.palette=(BG,PANEL,INK,MUTED,ACCENT,BORDER,ERROR)
         s=ttk.Style(self.root);s.theme_use("clam")
         s.configure("TFrame",background=BG);s.configure("Panel.TFrame",background=PANEL)
         s.configure("TLabel",background=BG,foreground=INK,font=("TkDefaultFont",10));s.configure("Panel.TLabel",background=PANEL,foreground=INK)
         s.configure("Muted.TLabel",background=PANEL,foreground=MUTED,font=("TkDefaultFont",9));s.configure("Accent.TLabel",background=PANEL,foreground=ACCENT,font=("TkDefaultFont",10,"bold"));s.configure("Title.TLabel",background=BG,foreground=INK,font=("TkDefaultFont",22,"bold"));s.configure("Card.TLabel",background=PANEL,foreground=ACCENT,font=("TkDefaultFont",20,"bold"));s.configure("Status.TLabel",background=BG,foreground=ACCENT,font=("TkDefaultFont",10,"bold"))
-        s.configure("TButton",background=BORDER,foreground=INK,borderwidth=0,padding=(10,8),font=("TkDefaultFont",10,"bold"));s.map("TButton",background=[("active","#405970"),("disabled","#253541")],foreground=[("disabled","#8093a7")]);s.configure("Primary.TButton",background=ACCENT,foreground="#102a24",padding=(12,8));s.map("Primary.TButton",background=[("active","#9df4df"),("disabled","#334b48")],foreground=[("disabled","#829d99")])
-        s.configure("TEntry",fieldbackground=BG,foreground=INK,insertcolor=INK,bordercolor=BORDER,padding=6);s.configure("TCombobox",fieldbackground=BG,foreground=INK,background=BORDER,arrowcolor=INK,padding=5);s.map("TCombobox",fieldbackground=[("readonly",BG)],foreground=[("readonly",INK)]);s.configure("TCheckbutton",background=PANEL,foreground=INK);s.map("TCheckbutton",background=[("active",PANEL)],foreground=[("active",ACCENT)]);s.configure("Horizontal.TProgressbar",troughcolor=BORDER,background=ACCENT,bordercolor=BORDER,lightcolor=ACCENT,darkcolor=ACCENT)
+        s.configure("TButton",background=BORDER,foreground=INK,borderwidth=0,padding=(10,8),font=("TkDefaultFont",10,"bold"));s.map("TButton",background=[("active","#c2d4d8" if self.light_theme else "#405970"),("disabled","#edf0f2" if self.light_theme else "#253541")],foreground=[("disabled","#72818a" if self.light_theme else "#8093a7")]);s.configure("Primary.TButton",background=ACCENT,foreground="#ffffff" if self.light_theme else "#102a24",padding=(12,8));s.map("Primary.TButton",background=[("active","#096659" if self.light_theme else "#9df4df"),("disabled","#d7dedf" if self.light_theme else "#334b48")],foreground=[("disabled","#50616b" if self.light_theme else "#829d99")])
+        s.configure("Caption.TLabel",background=BG,foreground=MUTED,font=("TkDefaultFont",10));s.configure("TEntry",fieldbackground=BG,foreground=INK,insertcolor=INK,bordercolor=BORDER,padding=6);s.configure("TCombobox",fieldbackground=BG,foreground=INK,background=BORDER,arrowcolor=INK,padding=5);s.map("TCombobox",fieldbackground=[("readonly",BG)],foreground=[("readonly",INK)]);s.configure("TCheckbutton",background=PANEL,foreground=INK);s.map("TCheckbutton",background=[("active",PANEL)],foreground=[("active",ACCENT)]);s.configure("Horizontal.TProgressbar",troughcolor=BORDER,background=ACCENT,bordercolor=BORDER,lightcolor=ACCENT,darkcolor=ACCENT)
+
+    def _apply_theme(self):
+        self._style()
+        bg,panel,ink,muted,accent,border,error=self.palette
+        self.root.configure(bg=bg)
+        self.logo_label.configure(bg=bg)
+        self.chat_list.configure(bg=panel,fg=ink,selectbackground=border,selectforeground=ink)
+        self.transcript.configure(bg=bg,fg=ink,selectbackground=border,insertbackground=ink)
+        self.prompt.configure(bg=bg,fg=ink,insertbackground=ink,highlightbackground=border)
+        for role,color in (("user",accent),("assistant",ink),("error",error),("system",muted)):
+            self.transcript.tag_configure(role,foreground=color)
+        self.transcript.tag_configure("body",foreground=ink)
+        self.theme_button.configure(text="Dark mode" if self.light_theme else "Light mode")
+
+    def toggle_theme(self):
+        self.light_theme=not self.light_theme;self._apply_theme()
 
     def _layout(self):
         r=self.root;shell=ttk.Frame(r,padding=18);shell.pack(fill="both",expand=True);shell.columnconfigure(1,weight=1);shell.rowconfigure(1,weight=1)
@@ -52,12 +71,12 @@ class NativeStudio:
             raw=files("inference_engine").joinpath("gui","neuraflux-logo.png").read_bytes()
             self.logo_image=tk.PhotoImage(data=base64.b64encode(raw).decode("ascii"));self.root.iconphoto(True,self.logo_image)
             self.logo_small=self.logo_image.subsample(max(1,self.logo_image.width()//42),max(1,self.logo_image.height()//42))
-            tk.Label(header,image=self.logo_small,bg=BG,borderwidth=0).grid(row=0,column=0,rowspan=2,padx=(0,10))
+            self.logo_label=tk.Label(header,image=self.logo_small,bg=BG,borderwidth=0);self.logo_label.grid(row=0,column=0,rowspan=2,padx=(0,10))
         except (OSError,tk.TclError):
-            tk.Label(header,text="N",bg=ACCENT,fg="#102a24",font=("TkDefaultFont",23,"bold"),width=2,padx=3,pady=2).grid(row=0,column=0,rowspan=2,padx=(0,10))
-        ttk.Label(header,text="Neuraflux / Local Studio",style="Title.TLabel").grid(row=0,column=1,sticky="w");ttk.Label(header,text="Native application · private local inference",foreground=MUTED).grid(row=1,column=1,sticky="w");ttk.Label(header,textvariable=self.connection,style="Status.TLabel").grid(row=0,column=2,rowspan=2,sticky="e")
+            self.logo_label=tk.Label(header,text="N",bg=ACCENT,fg="#102a24",font=("TkDefaultFont",23,"bold"),width=2,padx=3,pady=2);self.logo_label.grid(row=0,column=0,rowspan=2,padx=(0,10))
+        ttk.Label(header,text="Neuraflux / Local Studio",style="Title.TLabel").grid(row=0,column=1,sticky="w");ttk.Label(header,text="Native application · private local inference",style="Caption.TLabel").grid(row=1,column=1,sticky="w");ttk.Label(header,textvariable=self.connection,style="Status.TLabel").grid(row=0,column=2,rowspan=2,sticky="e")
         self.update_button=ttk.Button(header,textvariable=self.update_status,command=self.update_action);self.update_button.grid(row=0,column=3,rowspan=2,padx=(8,0))
-        self.model_toggle=ttk.Button(header,text="Model / API",command=self.toggle_model_panel);self.model_toggle.grid(row=0,column=4,rowspan=2,padx=(8,0))
+        self.model_toggle=ttk.Button(header,text="Model / API",command=self.toggle_model_panel);self.model_toggle.grid(row=0,column=4,rowspan=2,padx=(8,0));self.theme_button=ttk.Button(header,text="Dark mode",command=self.toggle_theme);self.theme_button.grid(row=0,column=5,rowspan=2,padx=(8,0))
         nav=ttk.Frame(shell,style="Panel.TFrame",padding=10);nav.grid(row=1,column=0,sticky="ns",padx=(0,10));nav.columnconfigure(0,weight=1);nav.rowconfigure(4,weight=1)
         ttk.Label(nav,text="CONVERSATIONS",style="Accent.TLabel").grid(row=0,column=0,sticky="w")
         self.sidebar_new=ttk.Button(nav,text="+ New chat",style="Primary.TButton",command=self.new_history);self.sidebar_new.grid(row=1,column=0,sticky="ew",pady=(8,4))
@@ -88,25 +107,32 @@ class NativeStudio:
         self.copy_url=ttk.Button(apirow,text="Copy endpoint",command=self.copy_endpoint);self.copy_url.grid(row=0,column=0,sticky="ew",padx=(0,4));self.copy_token=ttk.Button(apirow,text="Copy API token",command=self.copy_bearer);self.copy_token.grid(row=0,column=1,sticky="ew")
         label(12,"Bearer auth · /v1/models, /v1/generate-text, /v1/generate. /v1/chat/completions only on a recognised template. One request at a time.")
         self.browser_button=ttk.Button(side,text="Optional browser interface",command=self.open_browser);self.browser_button.grid(row=13,column=0,sticky="ew");label(14,"No cloud. No token in URL or transcript.")
-        workspace=ttk.Frame(shell);workspace.grid(row=1,column=1,sticky="nsew");workspace.columnconfigure(0,weight=1);workspace.rowconfigure(2,weight=1)
-        telemetry=ttk.Frame(workspace);telemetry.grid(row=0,column=0,sticky="ew",pady=(0,10))
+        workspace=ttk.Frame(shell);workspace.grid(row=1,column=1,sticky="nsew");workspace.columnconfigure(0,weight=1);workspace.rowconfigure(3,weight=1)
+        self.model_gate_text=tk.StringVar(r,value="Choose a local model to start a conversation")
+        self.model_gate=ttk.Frame(workspace,style="Panel.TFrame",padding=(12,10));self.model_gate.grid(row=0,column=0,sticky="ew",pady=(0,8));self.model_gate.columnconfigure(0,weight=1)
+        ttk.Label(self.model_gate,textvariable=self.model_gate_text,style="Panel.TLabel",font=("TkDefaultFont",12,"bold"),wraplength=550).grid(row=0,column=0,sticky="w")
+        self.gate_button=ttk.Button(self.model_gate,text="Choose model",style="Primary.TButton",command=self._model_gate_action);self.gate_button.grid(row=0,column=1,sticky="e",padx=(8,0))
+        telemetry=ttk.Frame(workspace);self.telemetry=telemetry;telemetry.grid(row=1,column=0,sticky="ew",pady=(0,10));telemetry.grid_remove()
+        self.model_panel.grid_remove()
         for idx,(key,title) in enumerate((("rate","Tokens / s"),("count","Output tokens"),("elapsed","Seconds"),("ram","Free RAM MiB"),("gpu","GPU peak MiB"))):
             telemetry.columnconfigure(idx,weight=1);card=ttk.Frame(telemetry,style="Panel.TFrame",padding=10);card.grid(row=0,column=idx,sticky="nsew",padx=(0 if idx==0 else 4,0));ttk.Label(card,text=title,style="Muted.TLabel").pack(anchor="w");ttk.Label(card,textvariable=self.metrics[key],style="Card.TLabel").pack(anchor="w")
-        toolbar=ttk.Frame(workspace);toolbar.grid(row=1,column=0,sticky="ew",pady=(0,6));toolbar.columnconfigure(0,weight=1);ttk.Label(toolbar,text="03 / CONVERSATION",style="Status.TLabel").grid(row=0,column=0,sticky="w")
+        toolbar=ttk.Frame(workspace);toolbar.grid(row=2,column=0,sticky="ew",pady=(0,6));toolbar.columnconfigure(0,weight=1);ttk.Label(toolbar,text="03 / CONVERSATION",style="Status.TLabel").grid(row=0,column=0,sticky="w")
         self.new_button=ttk.Button(toolbar,text="New chat",command=self.new_history);self.new_button.grid(row=0,column=1,padx=3);self.open_button=ttk.Button(toolbar,text="Open transcript",command=self.open_history);self.open_button.grid(row=0,column=2,padx=3);self.save_button=ttk.Button(toolbar,text="Save transcript",command=self.save_history);self.save_button.grid(row=0,column=3,padx=3)
         self.history_button=ttk.Button(toolbar,text="History",command=self.show_history);self.history_button.grid(row=0,column=4,padx=3)
-        self.history_check=ttk.Checkbutton(toolbar,text="Save locally",variable=self.remember,command=self.toggle_history);self.history_check.grid(row=1,column=1,columnspan=2,sticky="w");ttk.Label(toolbar,textvariable=self.history_status,foreground=MUTED).grid(row=1,column=3,columnspan=2,sticky="e")
-        chat=ttk.Frame(workspace,style="Panel.TFrame",padding=10);chat.grid(row=2,column=0,sticky="nsew");chat.rowconfigure(0,weight=1);chat.columnconfigure(0,weight=1)
+        self.history_check=ttk.Checkbutton(toolbar,text="Save locally",variable=self.remember,command=self.toggle_history);self.history_check.grid(row=1,column=1,columnspan=2,sticky="w");ttk.Label(toolbar,textvariable=self.history_status,style="Caption.TLabel").grid(row=1,column=3,columnspan=2,sticky="e")
+        chat=ttk.Frame(workspace,style="Panel.TFrame",padding=10);chat.grid(row=3,column=0,sticky="nsew");chat.rowconfigure(0,weight=1);chat.columnconfigure(0,weight=1)
         self.transcript=tk.Text(chat,state="disabled",bg=PANEL,fg=INK,relief="flat",highlightthickness=0,wrap="word",font=("TkDefaultFont",12),padx=14,pady=12,selectbackground=BORDER,insertbackground=INK);self.transcript.grid(row=0,column=0,sticky="nsew");scroll=ttk.Scrollbar(chat,orient="vertical",command=self.transcript.yview);scroll.grid(row=0,column=1,sticky="ns");self.transcript.configure(yscrollcommand=scroll.set)
         for role,color in (("user","#bcd8ff"),("assistant",ACCENT),("error",ERROR),("system",MUTED)):self.transcript.tag_configure(role,foreground=color,font=("TkDefaultFont",10,"bold"),spacing1=9)
-        self.transcript.tag_configure("body",spacing3=12);self._insert("system","Choose a model to begin. Conversation mode includes earlier successful turns from this model. A recognised model chat template is selected automatically; otherwise generic roles are used. Responses appear when generation completes.")
-        composer=ttk.Frame(workspace,style="Panel.TFrame",padding=10);composer.grid(row=3,column=0,sticky="ew",pady=(10,0));composer.columnconfigure(0,weight=1)
+        self.transcript.tag_configure("body",spacing3=12,lmargin1=14,lmargin2=14,rmargin=14);self._insert("system","Choose a model to begin. Conversation mode includes earlier successful turns from this model. A recognised model chat template is selected automatically; otherwise generic roles are used. Responses appear when generation completes.")
+        composer=ttk.Frame(workspace,style="Panel.TFrame",padding=10);composer.grid(row=4,column=0,sticky="ew",pady=(10,0));composer.columnconfigure(0,weight=1)
         opts=ttk.Frame(composer,style="Panel.TFrame");self.conversation_options=opts;self.options_open=False;opts.grid(row=0,column=0,columnspan=2,sticky="ew");opts.columnconfigure(1,weight=1);opts.grid_remove()
         ttk.Label(opts,text="Mode",style="Muted.TLabel").grid(row=0,column=0,padx=(0,6));self.mode_box=ttk.Combobox(opts,textvariable=self.mode,values=MODES,state="readonly",width=32);self.mode_box.grid(row=0,column=1,sticky="ew",padx=(0,8));ttk.Label(opts,text="Max output tokens",style="Muted.TLabel").grid(row=0,column=2,padx=(0,6));self.max_entry=ttk.Entry(opts,textvariable=self.max_tokens,width=6);self.max_entry.grid(row=0,column=3)
         self.prompt=tk.Text(composer,height=4,bg=BG,fg=INK,insertbackground=INK,highlightbackground=BORDER,relief="flat",wrap="word",font=("TkDefaultFont",12),padx=10,pady=8);self.prompt.grid(row=1,column=0,sticky="ew",pady=(8,6));self.prompt.bind("<Control-Return>",lambda event:(self.send(),"break")[1])
         self.send_button=ttk.Button(composer,text="Generate ↗",style="Primary.TButton",command=self.send);self.send_button.grid(row=1,column=1,sticky="ns",padx=(8,0),pady=(8,6))
-        self.progress=ttk.Progressbar(composer,mode="indeterminate",length=130);self.progress.grid(row=2,column=0,sticky="ew",pady=(2,0));ttk.Label(composer,textvariable=self.progress_text,style="Muted.TLabel").grid(row=2,column=1,sticky="e",padx=(8,0));ttk.Label(composer,text="Ctrl+Enter to send · final response, not streamed",style="Muted.TLabel").grid(row=3,column=0,sticky="w",pady=(5,0));self.options_button=ttk.Button(composer,text="Chat options ▸",command=self.toggle_options);self.options_button.grid(row=3,column=1,sticky="e",pady=(5,0))
-        ttk.Label(shell,textvariable=self.notice,foreground=MUTED,wraplength=1080,justify="left").grid(row=2,column=0,columnspan=3,sticky="ew",pady=(10,0))
+        self.spinner_text=tk.StringVar(r,value="")
+        self.spinner_label=ttk.Label(composer,textvariable=self.spinner_text,style="Accent.TLabel");self.spinner_label.grid(row=2,column=0,columnspan=2,sticky="w",pady=(3,2));self.spinner_label.grid_remove()
+        self.progress=ttk.Progressbar(composer,mode="indeterminate",length=130);self.progress.grid(row=3,column=0,sticky="ew",pady=(2,0));ttk.Label(composer,textvariable=self.progress_text,style="Muted.TLabel").grid(row=3,column=1,sticky="e",padx=(8,0));ttk.Label(composer,text="Ctrl+Enter to send · final response, not streamed",style="Muted.TLabel").grid(row=4,column=0,sticky="w",pady=(5,0));self.options_button=ttk.Button(composer,text="Chat options ▸",command=self.toggle_options);self.options_button.grid(row=4,column=1,sticky="e",pady=(5,0))
+        ttk.Label(shell,textvariable=self.notice,style="Caption.TLabel",wraplength=1080,justify="left").grid(row=2,column=0,columnspan=3,sticky="ew",pady=(10,0))
 
     def toggle_options(self):
         self.options_open=not self.options_open
@@ -126,10 +152,31 @@ class NativeStudio:
     def choose_nvrtc(self):
         f=filedialog.askopenfilename(title="Choose NVRTC DLL",filetypes=[("Windows DLL","*.dll"),("All files","*")])
         if f:self.nvrtc.set(f)
+    def _model_gate_action(self):
+        if self.info is not None:
+            if not self.model_panel_open:self.toggle_model_panel()
+        elif not (self.busy or self.preparing or self.loading):self.choose_model()
+
+    def _sync_model_gate(self,ready):
+        self.prompt.configure(state="normal" if ready and not self.busy and self.local_agent_window is None else "disabled")
+        if self.preparing or self.loading:
+            self.model_gate_text.set("Preparing your local model — please wait")
+            self.gate_button.configure(text="Loading model…",state="disabled")
+        elif ready:
+            self.model_gate_text.set("Ready · "+self.model_title.get())
+            self.gate_button.configure(text="Model settings",state="disabled" if self.busy else "normal")
+        else:
+            self.model_gate_text.set("Choose a local GGUF model before sending a message")
+            self.gate_button.configure(text="Choose model",state="normal")
+        if self.preparing or self.loading or self.busy:
+            self.spinner_label.grid()
+        else:self.spinner_text.set("");self.spinner_label.grid_remove()
+
     def _buttons(self):
         running=self.proc is not None and self.proc.poll() is None;blocked=running or self.preparing or self.loading;ready=self.info is not None and running and not self.loading
         self.select_button.configure(state="disabled" if blocked else "normal");self.start_button.configure(state="disabled" if blocked or not self.model.get() else "normal");self.stop_button.configure(state="normal" if blocked and self.local_agent_request is None else "disabled")
         self.local_agent_button.configure(state="disabled" if self.busy or self.preparing or self.loading else "normal")
+        self._sync_model_gate(ready)
         self.manual_check.configure(state="disabled" if blocked else "normal")
         for i,w in enumerate(self.adv_fields):w.configure(state="normal" if not blocked and (i==0 or self.manual.get()) and not (sys.platform!="win32" and i in (3,5)) else "disabled")
         self.backend_box.configure(state="readonly" if not blocked and self.manual.get() else "disabled");self.nvrtc_btn.configure(state="normal" if not blocked and self.manual.get() and sys.platform=="win32" else "disabled")
@@ -183,7 +230,7 @@ class NativeStudio:
         if expected and not re.fullmatch(r"[0-9a-f]{64}",expected):self.notice.set("Expected SHA-256 must contain exactly 64 hexadecimal digits.");return
         try:manual=AutoProfile(int(self.context.get()),int(self.ram.get()),int(self.gpu.get()),self.nvrtc.get().strip(),self.backend.get(),int(self.deadline.get()),"Manual hardware override") if self.manual.get() else None
         except ValueError:self.notice.set("Advanced hardware values must be integers.");return
-        self.session+=1;session=self.session;cancel=threading.Event();self.cancel_prepare=cancel;self.preparing=True;self.info=None;self.profile=None;self.last_error="";self.auto_retry=False;self.connection.set("● Inspecting model");self.notice.set("Reading GGUF header, detecting hardware and verifying file SHA-256…");self.progress.configure(mode="determinate",maximum=100,value=0);self.progress_text.set("Inspecting");self._buttons()
+        self.session+=1;session=self.session;cancel=threading.Event();self.cancel_prepare=cancel;self.preparing=True;self.info=None;self.profile=None;self.last_error="";self.auto_retry=False;self.connection.set("● Inspecting model");self.notice.set("Reading GGUF header, detecting hardware and verifying file SHA-256…");self.progress.configure(mode="determinate",maximum=100,value=0);self.progress_text.set("Inspecting");self.started_at=time.perf_counter();self._buttons()
         def worker():
             try:
                 profile=manual or auto_profile(path)
@@ -261,8 +308,8 @@ class NativeStudio:
         if self.remember.get():self.persist_turn(turn)
     def toggle_model_panel(self):
         self.model_panel_open=not self.model_panel_open
-        if self.model_panel_open:self.model_panel.grid()
-        else:self.model_panel.grid_remove()
+        if self.model_panel_open:self.model_panel.grid();self.telemetry.grid()
+        else:self.model_panel.grid_remove();self.telemetry.grid_remove()
 
     def _current_project(self):return self.project_ids.get(self.project_filter.get())
 
@@ -478,14 +525,20 @@ class NativeStudio:
                 except Exception:code=None  # external client may own serial engine; timeout is not proof of failure
                 self.events.put(("health",session,code))
             threading.Thread(target=check_health,daemon=True).start()
-        if self.started_at is not None:
-            elapsed=time.perf_counter()-self.started_at;self.progress_text.set(f"{'Generating' if self.busy else 'Loading'} · {elapsed:.1f} s")
+        if self.preparing or self.loading or self.busy:
+            self.spinner_frame=(self.spinner_frame+1)%3
+            dots=("● · ·","· ● ·","· · ●")[self.spinner_frame]
+            elapsed=time.perf_counter()-self.started_at if self.started_at is not None else 0
+            phase="Analysing selected files" if self.local_agent_request is not None else ("Thinking" if self.busy else ("Checking model file" if self.preparing else "Loading model"))
+            self.spinner_text.set(f"{dots}  {phase} · {elapsed:.1f}s")
+            if not self.preparing:self.progress_text.set(f"{phase} · {elapsed:.1f}s")
             if self.busy:self.metrics["elapsed"].set(f"{elapsed:.1f}")
+        else:self.spinner_text.set("")
         self.after_id=self.root.after(100,self.poll)
     def _replace_history(self,turns):
         self.cache_session=session_id();self.turns=turns;self.transcript.configure(state="normal");self.transcript.delete("1.0","end");self.transcript.configure(state="disabled")
         for turn in turns:self._insert(turn["role"],turn["text"])
-        if not turns:self._insert("system","New conversation. No previous turns will be sent.")
+        if not turns:self._insert("system","New conversation. Choose a model before sending a message." if self.info is None else "New conversation. No previous turns will be sent.")
     def new_history(self):
         if not self.busy and (not self.turns or messagebox.askyesno("New chat?","Start a new chat? Saved history remains available.")):
             self.history_id=session_id();self._replace_history([]);self.refresh_sidebar()
