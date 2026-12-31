@@ -89,7 +89,7 @@ def auto_profile(path, *, available_bytes=None, gpu_info=None, nvrtc_path=None):
     limit=metadata.get("llama.context_length")
     if type(limit) is not int or limit<2:raise ValueError("Unsupported GGUF context geometry.")
     # Avoid an oversized KV cache by default; advanced settings may raise context.
-    context=min(512,MAX_CONTEXT,limit)
+    context=min(256 if model.stat().st_size>8*1024**3 else 512,MAX_CONTEXT,limit)
     config_from_header(header,context)
     physical=(available_ram() if available_bytes is None else available_bytes)//MIB
     margin=max(512,physical//20)
@@ -99,10 +99,10 @@ def auto_profile(path, *, available_bytes=None, gpu_info=None, nvrtc_path=None):
     gpu_free,name=probe_gpu() if gpu_info is None else gpu_info
     nvrtc=installed_nvrtc() if nvrtc_path is None else nvrtc_path
     # WDDM/context/kernel setup consumes VRAM not reported as payload. A
-    # 4 GiB GPU uses the conservative ~half-free budget already validated
-    # in the small-device campaign; larger devices retain more headroom
-    # in absolute MiB. Live CUDA admission may still refuse and fall back.
-    gpu_cap=min(gpu_free//2,max(0,gpu_free-1024)) if gpu_free<=4096 else min(int(gpu_free*.8),max(0,gpu_free-1536))
+    # For <=4 GiB cards keep at least 1 GiB outside our planned payload,
+    # round down to a 256 MiB budget and cap at the tested 2560 MiB.
+    # Live CUDA admission independently checks physical headroom.
+    gpu_cap=min(2560,(max(0,gpu_free-1024)//256)*256) if gpu_free<=4096 else min(int(gpu_free*.8),max(0,gpu_free-1536))
     gpu=max(0,min(1024*1024,gpu_cap)) if nvrtc and gpu_free>=1024 else 0
     pins=None
     if gpu:
@@ -119,4 +119,4 @@ def auto_profile(path, *, available_bytes=None, gpu_info=None, nvrtc_path=None):
         note=f"Detected {name}, but no installed compatible NVRTC SDK found. Automatic CPU/RAM/file-backed mode selected; advanced CUDA setup optional."
     else:
         note=f"Automatic CPU/RAM/file-backed mode. {name}"
-    return AutoProfile(context,ram,gpu,nvrtc if gpu else "","hybrid",120,note,pins if gpu else None)
+    return AutoProfile(context,ram,gpu,nvrtc if gpu else "","hybrid",600 if model.stat().st_size>(ram+gpu)*MIB else 120,note,pins if gpu else None)

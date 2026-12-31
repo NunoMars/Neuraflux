@@ -121,6 +121,8 @@ def validate_options(args):
     if getattr(args,"q8_batch",False):
         if args.backend!="hybrid" or not args.gpu_mib or not args.batch_prefill or any(v is not None for v in adapter_fields):
             raise ValueError("Q8 batch requires hybrid GPU batch-prefill without adapter")
+    if getattr(args,"prefix_cache",False) and (args.backend!="hybrid" or not args.batch_prefill or getattr(args,"lookup",False)):
+        raise ValueError("prefix cache requires ordinary hybrid batch-prefill")
     if getattr(args,"lookup",False):
         if args.backend!="hybrid" or not args.batch_prefill or any(v is not None for v in adapter_fields) or getattr(args,"text",None) is not None:
             raise ValueError("lookup requires hybrid batch-prefill, token IDs, no adapter")
@@ -270,6 +272,7 @@ class LocalEngine:
         self.engine = self.device = None
         self.tokenizer = None
         self.chat_template = None
+        self._prefix_session=None;self._prefix_tokens=();self._prefix_pos=0
         started = time.monotonic()
         self.min_host_available = available_ram()
         if self.min_host_available < (args.ram_mib + args.reserve_ram_mib)*MIB + HOST_MARGIN:
@@ -356,10 +359,12 @@ class LocalEngine:
         if deadline is not None and time.monotonic() > deadline:
             raise RequestDeadline("generation deadline at token boundary")
 
-    def generate(self, payload, *, stop_token=None):
+    def generate(self, payload, *, stop_token=None, cache_session=None):
         if self.failed:
             raise RuntimeError("engine faulted; restart required")
         prompt, count = validate_tokens(payload, self.engine.cfg)
+        if cache_session is not None and (not getattr(self.args,"prefix_cache",False) or not isinstance(cache_session,str) or not re.fullmatch(r"[0-9a-f]{32}",cache_session)):
+            raise ValueError("prefix cache requires an enabled engine and a 32-digit session ID")
         if stop_token is not None and (type(stop_token) is not int or not 0<=stop_token<self.engine.cfg.vocab):
             raise ValueError("invalid stop token")
         engine = self.engine
@@ -381,7 +386,16 @@ class LocalEngine:
         borrowed_before=getattr(reader,"borrowed_bytes",0);copied_before=getattr(reader,"copied_bytes",0)
         lookup=getattr(self.args,"lookup",False)
         if lookup and stop_token is not None:raise ValueError("lookup currently supports token IDs only")
-        lookup_receipt=None;lookup_digest=None
+        lookup_receipt=None;lookup_digest=None;shared=0;prefill_calls=0
+        # Only the previous fully evaluated batch blocks in the SAME session and
+        # immutable engine are reusable. Every ordinary request or session change
+        # invalidates the logical cache; no persistence or extra KV allocation.
+        if cache_session is not None and cache_session==self._prefix_session and engine.pos==self._prefix_pos and not getattr(engine,"queue",None) and getattr(engine,"future",None) is None:
+            for previous,current in zip(self._prefix_tokens,prompt):
+                if previous!=current:break
+                shared+=1
+            shared=(min(shared,len(prompt)-1)//4)*4
+        self._prefix_session=None;self._prefix_tokens=();self._prefix_pos=0
         try:
             self.guard(deadline)
             if lookup:
@@ -392,8 +406,10 @@ class LocalEngine:
                 lookup_receipt={"target_calls":v["target_calls"],"verification_calls":sum(d["width"]>1 for d in v["decisions"]),
                     "extra_accepted":sum(d["accepted"]-1 for d in v["decisions"])}
             else:
-                engine.reset()
-                for offset in range(0, len(prompt), 4 if self.args.batch_prefill else 1):
+                if shared:engine.pos=shared
+                else:engine.reset()
+                for offset in range(shared, len(prompt), 4 if self.args.batch_prefill else 1):
+                    prefill_calls+=1
                     self.guard(deadline)
                     if self.args.batch_prefill:
                         logits = engine.batch_step(prompt[offset:offset+4])[-1]
@@ -425,6 +441,8 @@ class LocalEngine:
             self.failed = True
             raise
         elapsed = time.perf_counter() - start
+        if cache_session is not None:
+            self._prefix_session=cache_session;self._prefix_tokens=tuple(prompt[:len(prompt)//4*4]);self._prefix_pos=engine.pos
         # Resident and graph map precisely one encoded embedding row per step.
         # This is a logical extent, not observed physical cache/device IO.
         logical_bytes = (engine.read_bytes-bytes_before if hybrid else
@@ -432,7 +450,7 @@ class LocalEngine:
         if self.args.backend in ("token-graph","bundle-graph"):
             logical_bytes = 0
         return {"tokens": tokens, "model_sha256": self.args.sha256, "mode": "greedy_token_ids", "backend": self.args.backend,
-                "logits_sha256": lookup_digest if lookup else (None if token_only else trace.hexdigest()), "lookup":lookup_receipt, "q8_batch_calls":getattr(engine,"batch_calls",0)-batch_before,"token_only": token_only, "setup_s": self.setup_s,
+                "prefix_cache_tokens":shared,"prefill_calls":prefill_calls, "logits_sha256": lookup_digest if lookup else (None if token_only else trace.hexdigest()), "lookup":lookup_receipt, "q8_batch_calls":getattr(engine,"batch_calls",0)-batch_before,"token_only": token_only, "setup_s": self.setup_s,
                 "prefill_s": prefill, "decode_s": decode, "generation_s": elapsed,
                 "tokens_per_generation_s": len(tokens)/elapsed if elapsed>0 else None,
                 "post_prefill_tokens_per_s": (len(tokens)-1)/decode if len(tokens) > 1 and decode>0 else None,
@@ -464,11 +482,11 @@ class LocalEngine:
     def generate_text(self,payload):
         if self.failed:raise RuntimeError("engine faulted; restart required")
         if getattr(self.args,"lookup",False):raise ValueError("lookup currently supports token IDs only")
-        if not isinstance(payload,dict) or set(payload)!={"text","max_new_tokens"} or not isinstance(payload["text"],str) or not payload["text"]:
+        if not isinstance(payload,dict) or not {"text","max_new_tokens"}<=set(payload) or not set(payload)<={"text","max_new_tokens","cache_session"} or not isinstance(payload["text"],str) or not payload["text"]:
             raise ValueError("plain nonempty text request required")
         t=self.text_tokenizer()
         ids=t.encode(payload["text"])
-        result=self.generate({"tokens":ids,"max_new_tokens":payload["max_new_tokens"]},stop_token=t.eos)
+        result=self.generate({"tokens":ids,"max_new_tokens":payload["max_new_tokens"]},stop_token=t.eos,cache_session=payload.get("cache_session"))
         result.update(mode="greedy_plain_text",text=t.decode(result["tokens"]),
             prompt_token_count=len(ids),stop_reason="eos" if result["tokens"][-1]==t.eos else "length")
         return result
@@ -481,7 +499,7 @@ class LocalEngine:
         if self.failed:raise RuntimeError("engine faulted; restart required")
         if self.chat_template!=YI_TEMPLATE_ID or getattr(self.args,"lookup",False):raise ValueError("model-specific chat template is not supported; use /v1/generate-text or token IDs")
         t=self.text_tokenizer();ids,count=validate_chat_request(payload,self.args.sha256,self.engine.cfg.context,t)
-        result=self.generate({"tokens":ids,"max_new_tokens":count},stop_token=t.eos)
+        result=self.generate({"tokens":ids,"max_new_tokens":count},stop_token=t.eos,cache_session=payload.get("cache_session"))
         output,neutralized=neutralize_generated_markers(t.decode(result["tokens"]));result["neutralized_control_delimiters"]=neutralized;finish="stop" if result["tokens"][-1]==t.eos else "length"
         return {"id":"chatcmpl-"+secrets.token_hex(12),"object":"chat.completion","created":int(time.time()),"model":self.args.sha256,
                 "choices":[{"index":0,"message":{"role":"assistant","content":output},"finish_reason":finish}],
@@ -614,7 +632,7 @@ class Handler(BaseHTTPRequestHandler):
                          "gpu_budget_mib": args.gpu_mib, "host_available_mib": host_available,
                          "gpu_peak_payload_bytes": runtime.device.peak if runtime.device is not None else None,
                          "deadline_s": args.deadline_s, "setup_s": runtime.setup_s, "chat_template": runtime.chat_template,
-                         "text_enabled": not getattr(args, "lookup", False), "placement": runtime.placement})
+                         "text_enabled": not getattr(args, "lookup", False), "prefix_cache":getattr(args,"prefix_cache",False), "placement": runtime.placement})
 
     def do_GET(self):
         if self.server.gui:
@@ -741,6 +759,7 @@ def parser():
             sub.add_argument("--reserve-ram-mib", type=int, default=4096)
             sub.add_argument("--deadline-s", type=int, default=120)
             sub.add_argument("--batch-prefill", action="store_true")
+            sub.add_argument("--prefix-cache",action="store_true",help="Single explicit session: reuse full causal prefill blocks in existing KV; no persistence")
             sub.add_argument("--lookup",action="store_true",help="fixed greedy exact history lookup; hybrid batch-prefill token IDs only")
             sub.add_argument("--q8-batch",action="store_true",help="fused Q8 GPU matvec for two to four positions; explicit GPU scratch")
             sub.add_argument("--borrow-disk",action="store_true",help="two aligned borrowed read buffers; synchronous GPU consumption")

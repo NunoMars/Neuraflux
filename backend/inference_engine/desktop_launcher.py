@@ -30,6 +30,12 @@ def launch_command(model, sha, context, ram, gpu=0, nvrtc="", *, backend="hybrid
     if desktop_private:
         if port!=0:raise ValueError("desktop engine must bind its own port")
         flags.append("--desktop-ready")
+        if backend=="hybrid":
+            flags.extend(["--batch-prefill","--prefix-cache"])
+            if gpu and path.stat().st_size>gpu*1024**2:
+                flags.append("--stream-gpu")
+                if sys.platform=="win32" and path.stat().st_size>(gpu+ram)*1024**2:
+                    flags.extend(["--direct","--prefetch"])
     if nvrtc:
         flags.extend(["--nvrtc", nvrtc])
         if pins:flags.extend(["--nvrtc-sha256",pins[0],"--nvrtc-builtins-sha256",pins[1]])

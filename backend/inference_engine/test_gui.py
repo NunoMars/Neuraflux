@@ -119,6 +119,15 @@ class GuiTest(unittest.TestCase):
         else:self.fail("launcher engine not ready")
         self.assertEqual(self.request("/gui/status")[0],200)
 
+    @unittest.skipUnless(sys.platform=="win32","Windows direct disk flags")
+    def test_large_desktop_auto_streams_gpu_and_ssd(self):
+        from .runtime import Config
+        path=Path(self.tmp.name)/"larger-fixture.gguf";sha=make_gguf(path,config=Config(4096,256,1,8,2,4096,32),quant_kind="q8_0")
+        self.assertGreater(path.stat().st_size,2*1024**2)
+        dll=Path(self.tmp.name)/"nvrtc64_fixture.dll";dll.write_bytes(b"not executed")
+        cmd=launch_command(str(path),sha,16,1,1,str(dll),port=0,desktop_private=True)
+        for flag in ("--stream-gpu","--direct","--prefetch","--batch-prefill","--prefix-cache"):self.assertIn(flag,cmd)
+
     def test_desktop_widget_flow_if_display_available(self):
         # Actual native entry point, Tk widgets, CPU model and local HTTP API.
         try:

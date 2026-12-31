@@ -19,7 +19,7 @@ class NativeStudio:
         self.root=root;self.events=queue.Queue();self.proc=None;self.token=None;self.port=None;self.info=None;self.profile=None
         self.session=0;self.loading=False;self.preparing=False;self.busy=False;self.cancel_prepare=None;self.started_at=None;self.turns=[];self.last_error="";self.closed=False;self.auto_retry=False;self.health_inflight=False;self.last_health_check=0.0
         self.request_mode=MODES[0];self.request_sha=""
-        self.history_id=session_id();self.journal=None;self.redis_url=os.environ.get("NEURAFLUX_REDIS_URL","");self.relay_busy=False
+        self.history_id=session_id();self.cache_session=session_id();self.journal=None;self.redis_url=os.environ.get("NEURAFLUX_REDIS_URL","");self.relay_busy=False
         self.remember=tk.BooleanVar(root,value=os.environ.get("NEURAFLUX_NO_HISTORY")!="1");self.history_status=tk.StringVar(root,value="Local history off")
         if self.remember.get():
             try:self.journal=Journal(os.environ.get("NEURAFLUX_DESKTOP_HISTORY_DB") or default_path());self.history_status.set("Local history on" + (" / Redis configured" if self.redis_url else ""))
@@ -259,6 +259,7 @@ class NativeStudio:
         notices=[]
         try:route,payload=make_payload(value,mode,self.turns,sha,int(self.max_tokens.get()),self.info["context"],self.info["vocabulary"],self.info.get("chat_template"),notices)
         except (ValueError,TypeError,RecursionError,UnicodeError) as exc:self.notice.set(str(exc));return
+        if self.info.get("prefix_cache") and mode==MODES[0]:payload["cache_session"]=self.cache_session
         self.request_mode=mode;self.request_sha=sha;self._add("user",value,mode,sha);self.prompt.delete("1.0","end");self.busy=True;self.started_at=time.perf_counter();self._clear_metrics();self.metrics["elapsed"].set("0");self.progress.configure(mode="indeterminate");self.progress.start(12);self.progress_text.set("Generating…");self.request_notice=" ".join(notices);self.notice.set("Generation in progress; complete response, not streamed tokens. "+self.request_notice);self._buttons()
         session=self.session;port=self.port;token=self.token;timeout=self.info["deadline_s"]+30
         def run():
@@ -270,7 +271,7 @@ class NativeStudio:
             output=result["choices"][0]["message"]["content"];result=result["neuraflux"]
         else:output=result.get("text") if isinstance(result.get("text"),str) else json.dumps(result["tokens"])
         self._add("assistant",output,self.request_mode,self.request_sha);self.metrics["rate"].set(format_metric(result.get("tokens_per_generation_s")));self.metrics["count"].set(str(len(result["tokens"])));self.metrics["elapsed"].set(format_metric(result.get("generation_s")));self.metrics["ram"].set(format_metric(result.get("host_available_min_mib")))
-        peak=result.get("gpu_peak_payload_bytes");self.metrics["gpu"].set(format_metric(peak/1048576 if peak is not None else None));self.notice.set(f"Completed · {len(result['tokens'])} tokens. GPU metric is tracked payload; RAM is minimum physically available for this request. "+self.request_notice+(" Generated control delimiters neutralized." if result.get("neutralized_control_delimiters") else ""));self._finish_request()
+        peak=result.get("gpu_peak_payload_bytes");self.metrics["gpu"].set(format_metric(peak/1048576 if peak is not None else None));self.notice.set(f"Completed · {len(result['tokens'])} tokens. GPU metric is tracked payload; RAM is minimum physically available for this request. "+self.request_notice+(f" Reused {result['prefix_cache_tokens']} cached prompt tokens." if result.get("prefix_cache_tokens") else "")+(" Generated control delimiters neutralized." if result.get("neutralized_control_delimiters") else ""));self._finish_request()
     def _finish_request(self):
         self.busy=False;self.started_at=None;self.progress.stop();self.progress.configure(mode="determinate",value=0);self.progress_text.set("Ready");self._buttons()
     def poll(self):
@@ -287,7 +288,7 @@ class NativeStudio:
                 elif kind=="log":self.last_error=data[0]
                 elif kind=="ready":
                     if self.proc is None or self.proc.poll() is not None or not self.loading:continue
-                    self.port=data[0];self.info=data[1];self.loading=False;self.last_health_check=time.monotonic();self.started_at=None;self.progress.stop();self.progress.configure(mode="determinate",value=0);self.progress_text.set("Ready");self.connection.set("● Engine ready");self.endpoint.set(f"http://127.0.0.1:{self.port}");self.max_tokens.set(str(min(64,max(1,self.info["context"]//4))));self.metrics["ram"].set(format_metric(self.info.get("host_available_mib")));peak=self.info.get("gpu_peak_payload_bytes");self.metrics["gpu"].set(format_metric(peak/1048576 if peak is not None else None));self.notice.set(("Ready · verified Yi chat template selected automatically. " if self.info.get("chat_template") else "Ready · no supported model template; conversation uses generic text roles. ")+(self.profile.note if self.profile else ""));self._buttons()
+                    self.port=data[0];self.info=data[1];self.loading=False;self.last_health_check=time.monotonic();self.started_at=None;self.progress.stop();self.progress.configure(mode="determinate",value=0);self.progress_text.set("Ready");self.connection.set("● Engine ready");self.endpoint.set(f"http://127.0.0.1:{self.port}");self.max_tokens.set(str(min(8 if self.info.get("placement",{}).get("disk_weights",0)>=8*1024**3 else 64,max(1,self.info["context"]//4))));self.metrics["ram"].set(format_metric(self.info.get("host_available_mib")));peak=self.info.get("gpu_peak_payload_bytes");self.metrics["gpu"].set(format_metric(peak/1048576 if peak is not None else None));self.notice.set(("Ready · verified Yi chat template selected automatically. " if self.info.get("chat_template") else "Ready · no supported model template; conversation uses generic text roles. ")+(self.profile.note if self.profile else ""));self._buttons()
                 elif kind=="startup_error":self.stop();self.notice.set(f"Engine status unavailable: {data[0]}")
                 elif kind=="exited":
                     self.session+=1;self.proc=None;self.preparing=False
@@ -323,7 +324,7 @@ class NativeStudio:
             if self.busy:self.metrics["elapsed"].set(f"{elapsed:.1f}")
         self.after_id=self.root.after(100,self.poll)
     def _replace_history(self,turns):
-        self.turns=turns;self.transcript.configure(state="normal");self.transcript.delete("1.0","end");self.transcript.configure(state="disabled")
+        self.cache_session=session_id();self.turns=turns;self.transcript.configure(state="normal");self.transcript.delete("1.0","end");self.transcript.configure(state="disabled")
         for turn in turns:self._insert(turn["role"],turn["text"])
         if not turns:self._insert("system","New conversation. No previous turns will be sent.")
     def new_history(self):
