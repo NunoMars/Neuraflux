@@ -23,11 +23,11 @@
   "backend/inference_engine/runtime.py": "d3dd656c832cb3b620a43e2fc4295a39d176188334b70b7718bb0b783e657698",
   "backend/inference_engine/speculative.py": "0990ebbf2fd93d6700760626902b7d7cad7708bf4591be7a9c0d3ee3967fa1ef",
   "backend/inference_engine/spm_tokenizer.py": "dfc3cc6893b5b59ac604bf76987eb775d24fc15960eb01a31698486e0ce8ebbb",
-  "backend/inference_engine/standalone.py": "706b222162ea5662137670b8b8bb066ebfe0e61a0260bdc98b7c0546b2bdf57c",
+  "backend/inference_engine/standalone.py": "cf2570bc550a6ce8bded38ed669106ae127d3d2503f196ca0c311d1ec97432ea",
   "backend/inference_engine/test_spm_tokenizer_contract.py": "89dbdedb95878c251aae4c6ff8fcfb3b0eaecb78eea3e59b9a87aef1f67c4826",
-  "backend/inference_engine/test_standalone.py": "8898f40906dcbe3e8d424b7ad96909c721a123cd49a9d73b2906877205767480",
+  "backend/inference_engine/test_standalone.py": "28b02cd2f4a0d4929166ef3936aa255c7274619d5b2cba345b63d073e500e398",
   "backend/inference_engine/token_graph_cuda.py": "a08fa61d06ba62216a6ea11a155971c1055253cbafb35bde559e3d189a0ce20e",
   "backend/inference_engine/warp_cuda.py": "5f19098a04c77c017d7008804796947f26041e76bbb2d3828739ffd919d02d3e",
-  "pyproject.toml": "8d8d87ac2466523cc45953d1eaaa87cb035398c3a8da76d8deb0771a6b0c7cb3",
+  "pyproject.toml": "b14b6b61a3558e4d67a84adaf0a1daa33cfb69c30c14a79863a04b427dc9efa4",
   "scripts/build_neuraflux_standalone.py": "887a43281bcc7a8f2f2b27f1027f4d9364deaa5bdbad4f9e450e02d2625eec6c"
 }

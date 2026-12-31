@@ -342,8 +342,11 @@ class LocalEngine:
             raise ValueError("invalid stop token")
         engine = self.engine
         self.min_host_available = available_ram()
-        start = time.monotonic()
-        deadline = start + self.args.deadline_s
+        # Windows Python 3.11 monotonic may have a coarse tick. Use the
+        # high-resolution performance counter for durations, keep the
+        # independent monotonic deadline clock.
+        start = time.perf_counter()
+        deadline = time.monotonic() + self.args.deadline_s
         hybrid = self.args.backend == "hybrid"
         token_only = getattr(self.args, "token_only", False)
         step = engine.step_token if token_only else engine.step
@@ -375,10 +378,10 @@ class LocalEngine:
                     else:
                         logits = step(prompt[offset])
                     self.guard(deadline)
-                prefill = time.monotonic() - start
+                prefill = time.perf_counter() - start
                 tokens = []
                 trace = hashlib.sha256()
-                decode_start = time.monotonic()
+                decode_start = time.perf_counter()
                 for idx in range(count):
                     self.guard(deadline)
                     if token_only:
@@ -390,7 +393,7 @@ class LocalEngine:
                     if idx + 1 < count:
                         logits = step(tokens[-1])
                         self.guard(deadline)
-                decode = time.monotonic() - decode_start
+                decode = time.perf_counter() - decode_start
         except RequestDeadline:
             # Every check occurs outside a completed engine step. No in-flight
             # prefetch/weight mutation can survive this deadline interruption.
@@ -399,7 +402,7 @@ class LocalEngine:
         except BaseException:
             self.failed = True
             raise
-        elapsed = time.monotonic() - start
+        elapsed = time.perf_counter() - start
         # Resident and graph map precisely one encoded embedding row per step.
         # This is a logical extent, not observed physical cache/device IO.
         logical_bytes = (engine.read_bytes-bytes_before if hybrid else
@@ -409,8 +412,8 @@ class LocalEngine:
         return {"tokens": tokens, "model_sha256": self.args.sha256, "mode": "greedy_token_ids", "backend": self.args.backend,
                 "logits_sha256": lookup_digest if lookup else (None if token_only else trace.hexdigest()), "lookup":lookup_receipt, "q8_batch_calls":getattr(engine,"batch_calls",0)-batch_before,"token_only": token_only, "setup_s": self.setup_s,
                 "prefill_s": prefill, "decode_s": decode, "generation_s": elapsed,
-                "tokens_per_generation_s": len(tokens)/elapsed,
-                "post_prefill_tokens_per_s": (len(tokens)-1)/decode if len(tokens) > 1 and decode else None,
+                "tokens_per_generation_s": len(tokens)/elapsed if elapsed>0 else None,
+                "post_prefill_tokens_per_s": (len(tokens)-1)/decode if len(tokens) > 1 and decode>0 else None,
                 "host_available_min_mib": self.min_host_available/MIB,
                 "logical_weight_read_bytes": logical_bytes,
                 "logical_read_basis": "engine read counter" if hybrid else ("resident device embedding, zero request-time host reads" if self.args.backend in ("token-graph","bundle-graph") else "encoded embedding row extent multiplied by executed steps"),

@@ -160,6 +160,17 @@ class StandaloneTest(unittest.TestCase):
             self.assertFalse(runtime.failed)
             self.assertEqual(len(runtime.generate({"tokens": [1], "max_new_tokens": 1})["tokens"]), 1)
 
+    def test_sub_tick_duration_is_unknown_rate_not_fault(self):
+        args = parser().parse_args(["generate"] + self.base + ["--tokens", "[1]", "--max-new-tokens", "1"])
+        validate_options(args)
+        with LocalEngine(args) as runtime:
+            with patch("inference_engine.standalone.time.perf_counter",return_value=1.0):
+                result=runtime.generate({"tokens":[1],"max_new_tokens":1})
+            self.assertEqual(len(result["tokens"]),1)
+            self.assertEqual(result["generation_s"],0)
+            self.assertIsNone(result["tokens_per_generation_s"])
+            self.assertFalse(runtime.failed)
+
     def test_malformed_header_and_changed_weight_file_fail_closed(self):
         body = bytearray(self.model.read_bytes())
         offset = body.index(b"llama.block_count") + len(b"llama.block_count") + 4
