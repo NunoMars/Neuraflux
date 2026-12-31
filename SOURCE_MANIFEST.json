@@ -55,7 +55,7 @@
   "scripts/build_neuraflux_standalone.py": "d5ad8acfa94bf56e9215d64d7b6ede87063d1ef03033be4fd1a8c05fdc3e0139",
   "scripts/packaging/Launcher.cs": "4e721a0304b2af6c9fd7c450f825657c9e0689163da6a78c146499355082e059",
   "scripts/packaging/Setup.cs": "f094ba611c2e2833c78df64fdbcf33c12e17bf71a2400974cfb184a894caed69",
-  "scripts/packaging/build_desktop_packages.py": "0a11397020010e68d9b26756e7d8c8be55041b76be6a5f7ae2ce75e5f2545891",
+  "scripts/packaging/build_desktop_packages.py": "dcab0664c85382a8ffec7ae1ece39d3e3950affa4a8dbc71c746f35c87b9b72e",
   "scripts/packaging/desktop_install.py": "ca15ee5cc9f9c5b24500bfd7bed5335d337581ec369ac020b9793735ae71bbaf",
   "scripts/packaging/install-neuraflux.sh": "862c7c415d66bf4eb8f968c7256992242162ebfaeef730fdbb496695b796d2bb",
   "scripts/packaging/licenses/PROVENANCE.json": "47105d01649187317d7519c3562718c0dd21b31c7c53af04b9d37a04ba2ed800",

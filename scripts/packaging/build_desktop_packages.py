@@ -181,8 +181,11 @@ def linux_dependencies(stage):
     # Ask the actual packaged Tk interpreter where its init scripts come from
     # and resolve those precise files to installed distro packages as well.
     runtime=stage/"runtime/bin/python3.15"
-    script="import json, tkinter; from pathlib import Path; r=tkinter.Tk(); r.withdraw(); print(json.dumps([str(Path(r.tk.call('info','library'))/'init.tcl'),str(Path(r.tk.call('set','tk_library'))/'tk.tcl')])); r.destroy()"
-    script_files=json.loads(run(runtime,"-I","-B","-c",script,capture_output=True,text=True,env=env).stdout)
+    script="import json, tkinter; from pathlib import Path; r=tkinter.Tk(); r.withdraw(); print(json.dumps([str(Path(str(r.tk.call('info','library')))/'init.tcl'),str(Path(str(r.tk.call('set','tk_library')))/'tk.tcl')])); r.destroy()"
+    try:
+        script_files=json.loads(run(runtime,"-I","-B","-c",script,capture_output=True,text=True,env=env).stdout)
+    except subprocess.CalledProcessError as exc:
+        raise RuntimeError(f"Tcl/Tk initialization probe failed: {exc.stderr}") from exc
     if len(script_files)!=2:raise RuntimeError("Could not establish Tcl/Tk script dependencies.")
     for source in script_files:
         if not Path(source).is_file():raise RuntimeError(f"Missing Tcl/Tk initialization script: {source}")
