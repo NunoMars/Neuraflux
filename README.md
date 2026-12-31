@@ -172,12 +172,9 @@ neuraflux serve-batch --model MODEL.gguf --sha256 MODEL_SHA256 --context 64 `
   --parallel-slots 2 --pending-limit 3 --deadline-s 120 --port 8766
 ```
 
-CPU synthetic tests use a real CLI listener, concurrent HTTP submissions,
-strictly equal greedy tokens and logits digests versus serial generation,
-queue overload/deadline isolation, slot reuse, auth/host checks and a
-real zipapp launch. The GPU HTTP path still requires validation on the
-target machine; previously measured research-engine batching results do
-not establish end-to-end HTTP throughput or general model compatibility.
+CPU synthetic tests use an actual CLI listener, concurrent HTTP submissions, exact greedy token/logit parity, queue and auth checks, and a real zipapp launch.
+
+**Measured on a 4 GiB RTX 2050:** 7B Q8_0 real authenticated HTTP throughput +80.5% (17.27 to 9.57 s for three staggered requests), with identical logits and 44.4% fewer physical SSD reads. Research-engine results: +77.2% on 13B Q8_0 and +45.6% on 34B Q4_0. These are matched serial comparisons of Neuraflux, not competitor speed claims or universal guarantees. [Methodology and scope](docs/CONTINUOUS_BATCH_BENCHMARK.md).
 
 ## Supported scope and limitations
 
