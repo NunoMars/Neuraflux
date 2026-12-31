@@ -40,7 +40,7 @@ def scheduler_reservation(context,vocab,pending_limit):
     # Include bounded broker input, host-side token output/digests, temporary
     # HTTP request bodies and up to four copied logit rows.
     return (1024**2 + pending_limit*context*128
-            + (pending_limit+4)*(24*1024+128*64+8192) + MAX_ROWS*vocab*4)
+            + (pending_limit+4)*(24*1024*32+128*64+8192) + MAX_ROWS*vocab*4)
 
 
 class ContinuousGGUF(IndependentGGUF):

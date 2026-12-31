@@ -1,8 +1,8 @@
-"""Opt-in loopback token-ID API with bounded, owner-thread continuous batching.
+"""Opt-in loopback token/text/recognized chat API with bounded continuous batching.
 
 HTTP threads only validate/queue requests and wait for private results. All
-model initialization, guards, KV mutations, CUDA calls and cleanup belong to
-the main thread. This is not a chat/text API, desktop or remote service.
+model initialization, tokenization, decode, guards, KV mutations, CUDA calls
+and cleanup belong to the main thread. This is not a remote/desktop service.
 """
 from collections import deque
 from contextlib import ExitStack
@@ -20,8 +20,18 @@ import time
 from types import SimpleNamespace
 
 from .continuous_batch import ContinuousGGUF,ContinuousQ8GGUF,ContinuousPinnedGGUF,ContinuousScheduler
+from .gguf import parse
+from .spm_tokenizer import SpmTokenizer
+from .chat_contract import (YI_TEMPLATE_ID,detect_template,encode_yi,
+                            validate_chat_request,neutralize_generated_markers)
 from .standalone import (MIB,MAX_BODY,HOST_MARGIN,available_ram,bound_header,
                          bounded_int,model_identity,parse_json,validate_tokens)
+
+
+TOKEN_PATH="/v1/batch/generate"
+TEXT_PATH="/v1/generate-text"
+CHAT_PATH="/v1/chat/completions"
+GENERATION_ROUTES=(TOKEN_PATH,TEXT_PATH,CHAT_PATH)
 
 
 def validate_batch_options(args):
@@ -29,8 +39,8 @@ def validate_batch_options(args):
     bounded_int(args.pending_limit,"total outstanding requests",args.parallel_slots,32)
     bounded_int(args.batch_window_ms,"idle admission window",0,50)
     bounded_int(args.port,"port",1024,65535)
-    if args.backend!="hybrid" or any(getattr(args,k,False) for k in ("adapter_dir","adapter_sha","adapter_ram_mib","adapter_gpu_mib","prefix_cache","lookup","token_only","prefer_pinned_io")):
-        raise ValueError("continuous API supports hybrid token IDs only: no adapters, prefix sharing, lookup or alternate layouts")
+    if args.backend!="hybrid" or any(getattr(args,k,False) for k in ("adapter_dir","adapter_sha","adapter_ram_mib","adapter_gpu_mib","prefix_cache","lookup","token_only","prefer_pinned_io","q8_batch","borrow_disk")):
+        raise ValueError("continuous API supports hybrid greedy generation only: no adapters, prefix sharing, lookup or alternate layouts")
     if args.gpu_mib:
         if not (args.direct and args.prefetch and args.stream_gpu and args.nvrtc_sha256 and args.nvrtc_builtins_sha256):
             raise ValueError("continuous GPU requires Windows direct/prefetch/stream and pinned NVRTC plus builtins")
@@ -43,12 +53,16 @@ class BatchRuntime:
     def __init__(self,args):
         self.owner=threading.get_ident()
         self.args=args;self.stack=ExitStack();self.device=None
+        self.tokenizer=None;self.chat_template=None;self.text_reason=None
+        self.tokenizer_reserved_bytes=0;self.loaded_at=int(time.time())
         self.identity=model_identity(args.model)
         try:
             if available_ram()<(args.ram_mib+args.reserve_ram_mib)*MIB+HOST_MARGIN:
                 raise MemoryError("host budget plus physical reserve not available")
             bound_header(args.model)
-            opts=dict(expected_sha=args.sha256,context=args.context,ram_budget=args.ram_mib*MIB,
+            self._prepare_tokenizer()
+            opts=dict(expected_sha=args.sha256,context=args.context,
+                      ram_budget=args.ram_mib*MIB-self.tokenizer_reserved_bytes,
                       streams=args.parallel_slots,pending_limit=args.pending_limit)
             cls=ContinuousGGUF
             if args.gpu_mib:
@@ -66,8 +80,92 @@ class BatchRuntime:
             self.engine=self.stack.enter_context(cls(args.model,**opts))
             if getattr(args,"pinned_io",False):self.engine.enable_pin(1024*MIB)
             self.guard()
+            if self.tokenizer is not None and len(self.tokenizer.pieces)!=self.engine.cfg.vocab:
+                raise ValueError("tokenizer vocabulary mismatch")
+            self.loaded_at=int(time.time())
         except BaseException:
             self.stack.close();raise
+
+    def _prepare_tokenizer(self):
+        # Parse bounded GGUF metadata only on the owner. The model SHA and
+        # identity are verified by the engine before the listener starts.
+        header=parse(self.args.model)
+        vocab=header["metadata"].get("tokenizer.ggml.tokens",{}).get("count",0)
+        if not 1<=vocab<=131072:
+            self.text_reason="unsupported tokenizer vocabulary";return
+        # Conservative reservation for retained Python metadata/lookup maps
+        # and temporary encoding work; header bytes bound source strings.
+        core=2*MIB+8*header["data_offset"]+512*vocab
+        if core>=self.args.ram_mib*MIB:
+            self.text_reason="tokenizer memory budget unavailable";return
+        if available_ram()<(self.args.ram_mib+self.args.reserve_ram_mib)*MIB+HOST_MARGIN:
+            raise MemoryError("host budget plus physical reserve not available")
+        try:
+            tokenizer=SpmTokenizer.from_gguf(self.args.model)
+        except (ValueError,UnicodeError):
+            self.text_reason="unsupported tokenizer";return
+        # Per-request decoded text/JSON escaping are bounded by the maximum
+        # piece length, up to 128 tokens and the bounded HTTP handler count.
+        piece_bytes=max(len(p.encode("utf-8")) for p in tokenizer.pieces)
+        output=(self.args.pending_limit+4)*(128*max(piece_bytes,4)*16+32*1024)
+        reserved=core+output
+        if reserved>=self.args.ram_mib*MIB:
+            self.text_reason="tokenizer memory budget unavailable";return
+        self.tokenizer=tokenizer
+        self.tokenizer_reserved_bytes=reserved
+        template=detect_template(self.args.model)
+        if template==YI_TEMPLATE_ID:
+            try:encode_yi(tokenizer,[{"role":"user","content":"test"}])
+            except ValueError:pass
+            else:self.chat_template=template
+        self.text_reason=None
+
+    def prepare_request(self,job):
+        # Tokenization/template render on owner only; never in HTTP handler.
+        if threading.get_ident()!=self.owner:raise RuntimeError("batch runtime owner mismatch")
+        if job.route==TOKEN_PATH:return
+        t=self.tokenizer
+        if t is None:raise ValueError("model tokenizer is not supported")
+        payload=job.payload
+        if job.route==TEXT_PATH:
+            if (not isinstance(payload,dict) or set(payload)!={"text","max_new_tokens"}
+                    or not isinstance(payload["text"],str) or not payload["text"]):
+                raise ValueError("plain nonempty text request required; no cache_session")
+            ids=t.encode(payload["text"])
+            ids,count=validate_tokens({"tokens":ids,"max_new_tokens":payload["max_new_tokens"]},self.engine.cfg)
+        elif job.route==CHAT_PATH:
+            if self.chat_template!=YI_TEMPLATE_ID:
+                raise ValueError("model-specific chat template is not supported; use token IDs or plain text")
+            if not isinstance(payload,dict) or "cache_session" in payload:
+                raise ValueError("continuous chat does not support cache_session")
+            ids,count=validate_chat_request(payload,self.args.sha256,self.engine.cfg.context,t)
+            ids,count=validate_tokens({"tokens":ids,"max_new_tokens":count},self.engine.cfg)
+        else:raise ValueError("unsupported route")
+        job.prompt=tuple(ids);job.count=count;job.stop_token=t.eos;job.payload=None
+
+    def format_result(self,job):
+        # Decode and model-specific output formatting also stay on owner.
+        if threading.get_ident()!=self.owner:raise RuntimeError("batch runtime owner mismatch")
+        result={"tokens":job.tokens,"model_sha256":self.args.sha256,"mode":"greedy_token_ids",
+                "batch_mode":"continuous","logits_sha256":job.digest.hexdigest(),
+                "generation_s_including_queue":time.monotonic()-job.submitted,
+                "first_token_s_including_queue":job.first}
+        if job.route==TOKEN_PATH:return result
+        t=self.tokenizer
+        if t is None:raise RuntimeError("tokenizer unavailable after request admission")
+        finish="stop" if job.tokens[-1]==t.eos else "length"
+        output=t.decode(job.tokens)
+        if job.route==TEXT_PATH:
+            result.update(mode="greedy_plain_text",text=output,prompt_token_count=len(job.prompt),
+                          stop_reason="eos" if finish=="stop" else "length")
+            return result
+        output,neutralized=neutralize_generated_markers(output)
+        result["neutralized_control_delimiters"]=neutralized
+        return {"id":"chatcmpl-"+secrets.token_hex(12),"object":"chat.completion",
+                "created":int(time.time()),"model":self.args.sha256,
+                "choices":[{"index":0,"message":{"role":"assistant","content":output},"finish_reason":finish}],
+                "usage":{"prompt_tokens":len(job.prompt),"completion_tokens":len(job.tokens),
+                         "total_tokens":len(job.prompt)+len(job.tokens)},"neuraflux":result}
 
     def guard(self):
         if threading.get_ident()!=self.owner:
@@ -96,6 +194,9 @@ class Job:
     status: str|None=None
     result: dict|None=None
     cancelled: bool=False
+    route: str=TOKEN_PATH
+    payload: object=None
+    stop_token: int|None=None
 
 
 class Broker:
@@ -110,19 +211,33 @@ class Broker:
         self.deadline_s=runtime.args.deadline_s
         self.window=runtime.args.batch_window_ms/1000
         self.slots=runtime.args.parallel_slots
+        self.text_enabled=getattr(runtime,"tokenizer",None) is not None
+        self.chat_template=getattr(runtime,"chat_template",None)
+        self.text_reason=getattr(runtime,"text_reason",None)
+        self.tokenizer_reserved_bytes=getattr(runtime,"tokenizer_reserved_bytes",0)
+        self.loaded_at=getattr(runtime,"loaded_at",int(time.time()))
         self.cv=threading.Condition()
         self.jobs={};self.pending=deque()
         self.stopped=False;self.faulted=False
         self.stats=dict(batch_steps=0,scheduled_rows=0,logical_weight_read_bytes=0,
                         uncached_read_bytes=None,max_live_slots_observed=0,multi_slot_steps=0)
 
-    def enqueue(self,payload):
-        prompt,count=validate_tokens(payload,self.cfg)
+    def enqueue(self,payload,route=TOKEN_PATH):
+        if route==TOKEN_PATH:
+            prompt,count=validate_tokens(payload,self.cfg);payload=None
+        elif route in (TEXT_PATH,CHAT_PATH):
+            # Immutable capability snapshot only. Full validation/tokenization
+            # awaits owner after bounded admission.
+            if route==TEXT_PATH and not self.text_enabled:raise ValueError("model tokenizer is not supported")
+            if route==CHAT_PATH and not self.chat_template:raise ValueError("model-specific chat template is not supported")
+            if not isinstance(payload,dict):raise ValueError("JSON request object required")
+            prompt,count=[],0
+        else:raise ValueError("unsupported route")
         with self.cv:
             if self.stopped or self.faulted:raise RuntimeError("batch engine unavailable")
             if len(self.jobs)>=self.limit:raise OverflowError("batch capacity reached")
             now=time.monotonic()
-            job=Job(secrets.token_hex(16),tuple(prompt),count,now,now+self.deadline_s)
+            job=Job(secrets.token_hex(16),tuple(prompt),count,now,now+self.deadline_s,route=route,payload=payload)
             self.jobs[job.ident]=job;self.pending.append(job);self.cv.notify()
             return job
 
@@ -136,15 +251,11 @@ class Broker:
                 return "timeout",None
             return job.status,job.result
 
-    def _finish_locked(self,job,status):
+    def _finish_locked(self,job,status,result=None):
         if job.ident not in self.jobs:return
-        if status=="completed" and not job.cancelled and time.monotonic()<job.deadline:
-            elapsed=time.monotonic()-job.submitted
-            job.result={"tokens":job.tokens,"model_sha256":self.sha,"mode":"greedy_token_ids",
-                        "batch_mode":"continuous","logits_sha256":job.digest.hexdigest(),
-                        "generation_s_including_queue":elapsed,"first_token_s_including_queue":job.first}
-        elif status=="completed":status="timeout"
-        job.status=status
+        if status in ("completed","invalid") and (job.cancelled or time.monotonic()>=job.deadline):
+            status="timeout";result=None
+        job.status=status;job.result=result;job.payload=None
         self.jobs.pop(job.ident);job.done.set()
 
     def close(self,*,faulted=False):
@@ -158,7 +269,16 @@ class Broker:
             return dict(status="faulted" if self.faulted or self.stopped else "ready",
                         mode="continuous_token_ids",slots=self.slots,
                         outstanding_requests=len(self.jobs),capacity=self.limit,
-                        model_sha256=self.sha,pinned_host_bytes=self.pinned_host_bytes,**self.stats)
+                        model_sha256=self.sha,pinned_host_bytes=self.pinned_host_bytes,text_enabled=self.text_enabled,
+                        text_reason=self.text_reason,chat_template=self.chat_template,
+                        tokenizer_reserved_bytes=self.tokenizer_reserved_bytes,
+                        routes=[TOKEN_PATH]+([TEXT_PATH] if self.text_enabled else [])+
+                               ([CHAT_PATH] if self.chat_template else []),**self.stats)
+
+    def models(self):
+        return {"object":"list","data":[{"id":self.sha,"object":"model","created":self.loaded_at,
+                "owned_by":"local-neuraflux","chat_template":self.chat_template,
+                "text_enabled":self.text_enabled,"batch_mode":"continuous"}]}
 
     def run(self):
         """Must run on the same thread that built runtime; no worker owns CUDA."""
@@ -188,31 +308,52 @@ class Broker:
                             if job.cancelled or now>=job.deadline:
                                 if job.ident in scheduler.requests:scheduler.cancel(job.ident)
                                 self._finish_locked(job,"timeout")
-                        while self.pending:
-                            job=self.pending.popleft()
+                        pending=list(self.pending);self.pending.clear()
+                    # Tokenization may be relatively expensive; do not hold
+                    # the HTTP mailbox lock while encoding/rendering.
+                    for job in pending:
+                        with self.cv:
+                            if job.ident not in self.jobs:continue
+                            if job.cancelled or time.monotonic()>=job.deadline:
+                                self._finish_locked(job,"timeout");continue
+                        if job.route!=TOKEN_PATH:
+                            runtime.guard()
+                            try:runtime.prepare_request(job)
+                            except (ValueError,UnicodeError,RecursionError):
+                                with self.cv:self._finish_locked(job,"invalid")
+                                continue
+                            runtime.guard()
+                        with self.cv:
                             if job.ident not in self.jobs:continue
                             remaining=job.deadline-time.monotonic()
-                            if remaining<=0:self._finish_locked(job,"timeout");continue
-                            scheduler.submit(job.ident,job.prompt,job.count,timeout_s=remaining)
+                            if remaining<=0 or job.cancelled:self._finish_locked(job,"timeout");continue
+                            scheduler.submit(job.ident,job.prompt,job.count,stop_token=job.stop_token,timeout_s=remaining)
                     runtime.guard()
                     events=scheduler.tick()
                     runtime.guard()
                     if scheduler.failed:raise RuntimeError("shared batch kernel failed")
                     with self.cv:
-                        for event in events:
-                            job=self.jobs.get(event.request_id)
-                            if job is None:continue
-                            if event.status=="token":
-                                if job.cancelled or time.monotonic()>=job.deadline:continue
-                                if job.first is None:job.first=time.monotonic()-job.submitted
-                                job.tokens.append(event.token);job.digest.update(event.logits.tobytes())
-                            else:self._finish_locked(job,event.status)
                         reader=getattr(runtime.engine,"direct_reader",None)
                         self.stats.update(batch_steps=scheduler.batch_count,scheduled_rows=scheduler.rows_processed,
                                           logical_weight_read_bytes=runtime.engine.read_bytes,
                                           uncached_read_bytes=reader.os_bytes if reader else None,
                                           max_live_slots_observed=scheduler.max_active_seen,
                                           multi_slot_steps=scheduler.multi_slot_steps)
+                    for event in events:
+                        with self.cv:
+                            job=self.jobs.get(event.request_id)
+                            if job is None:continue
+                            if event.status=="token":
+                                if job.cancelled or time.monotonic()>=job.deadline:continue
+                                if job.first is None:job.first=time.monotonic()-job.submitted
+                                job.tokens.append(event.token);job.digest.update(event.logits.tobytes())
+                                continue
+                            if event.status!="completed" or job.cancelled or time.monotonic()>=job.deadline:
+                                self._finish_locked(job,event.status);continue
+                        # Decode/JSON formatting is owner-only and outside the
+                        # queue lock. A timeout racing decode is rechecked.
+                        result=runtime.format_result(job)
+                        with self.cv:self._finish_locked(job,"completed",result)
         except BaseException:
             self.close(faulted=True);raise
         finally:
@@ -245,6 +386,10 @@ class BatchHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if not self.authenticate():return
+        if self.path=="/v1/models":
+            result=self.server.broker.health()
+            if result["status"]!="ready":self.reply(503,{"status":"faulted"});return
+            self.reply(200,self.server.broker.models());return
         if self.path!="/health":
             self.reply(404,{"error":"route not found"});return
         result=self.server.broker.health()
@@ -252,7 +397,7 @@ class BatchHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         if not self.authenticate():return
-        if self.path!="/v1/batch/generate":
+        if self.path not in GENERATION_ROUTES:
             self.reply(404,{"error":"route not found"});return
         if self.headers.get_all("Content-Type")!=["application/json"] or self.headers.get_all("Transfer-Encoding") is not None:
             self.reply(415,{"error":"JSON Content-Type and fixed length required"});return
@@ -266,17 +411,22 @@ class BatchHandler(BaseHTTPRequestHandler):
             raw=self.rfile.read(size)
             if len(raw)!=size:raise ValueError("incomplete body")
             payload=parse_json(raw.decode("utf-8"))
-            job=self.server.broker.enqueue(payload)
+            job=self.server.broker.enqueue(payload,self.path)
         except (ValueError,UnicodeError,RecursionError,TimeoutError):
-            self.reply(400,{"error":"invalid generation request"});return
+            self.invalid();return
         except OverflowError:
             self.reply(429,{"error":"batch capacity reached"});return
         except RuntimeError:
             self.reply(503,{"error":"batch engine unavailable"});return
         status,result=self.server.broker.wait(job)
         if status=="completed":self.reply(200,result)
+        elif status=="invalid":self.invalid()
         elif status=="timeout":self.reply(408,{"error":"request deadline exceeded"})
         else:self.reply(503,{"error":"generation failed; restart required"})
+
+    def invalid(self):
+        error={"message":"invalid or unsupported generation request","type":"invalid_request_error"} if self.path==CHAT_PATH else "invalid generation request"
+        self.reply(400,{"error":error})
 
     def do_OPTIONS(self):self.reply(405,{"error":"unsupported method"})
 

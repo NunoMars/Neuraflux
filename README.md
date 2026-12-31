@@ -125,7 +125,7 @@ neuraflux serve --gui --model model.gguf --sha256 MODEL_SHA256 --ram-mib 2048 --
 
 Open `http://127.0.0.1:8765/gui/` and use the same local bearer token. This optional interface is same-origin only, does not expose a file browser API, does not store prompts or tokens, and does not request external services. The original CLI and HTTP routes are preserved. A native desktop application and web GUI are included in the deterministic zip application; native launch is `python neuraflux.pyz gui-launch`. No Python runtime, model, or NVIDIA redistributable is bundled in the source/zipapp distribution.
 
-## Continuous token-ID API (experimental, explicitly opt-in)
+## Continuous local HTTP API (experimental, explicitly opt-in)
 
 `serve-batch` is a separate, local-only service; the existing `serve`,
 native chat and plain-text APIs remain unchanged. Continuous scheduling
@@ -141,26 +141,47 @@ neuraflux serve-batch --model model.gguf --sha256 MODEL_SHA256 --context 128 \
   --ram-mib 3072 --parallel-slots 2 --pending-limit 8 --batch-window-ms 5 --port 8766
 ```
 
-The authenticated `POST http://127.0.0.1:8766/v1/batch/generate` accepts
-only JSON `{"tokens":[1,2,3],"max_new_tokens":4}` (raw integer token IDs).
-Use independent concurrent HTTP requests, each with
-`Authorization: Bearer <NEURAFLUX_API_TOKEN>`. Responses include generated
-tokens, exact per-request logits digest and durations including queue time.
-Authenticated `GET /health` reports global batch steps, scheduled rows,
-multi-slot steps and cumulative engine read counters; those counters are
-not attributed to individual clients.
+Send independent concurrent HTTP requests to the local listener, with
+`Authorization: Bearer <NEURAFLUX_API_TOKEN>` and JSON content type.
+Available POST routes:
+
+- `/v1/batch/generate`: `{"tokens":[1,2,3],"max_new_tokens":4}` (integer token IDs).
+- `/v1/generate-text`: `{"text":"Hello","max_new_tokens":4}` for a supported
+  Llama/SentencePiece tokenizer. Returns decoded text, tokens, digest and stop reason.
+- `/v1/chat/completions`: only if the GGUF's exact recognized Yi ChatML
+  template and tokenizer contract are valid, for example
+  `{"model":"MODEL_SHA256","messages":[{"role":"user","content":"Hello"}],"max_tokens":4,"stream":false,"temperature":0}`.
+  Returns a non-streaming OpenAI-compatible completion with usage, finish reason
+  and Neuraflux per-request digests/timing. Roles and context limits are checked.
+
+Tokenization, recognized template rendering, inference and decoding
+all run on the same owner thread; one invalid/expired request cannot mutate
+another slot. Only greedy decoding is supported (`temperature=0`, `top_p=1`,
+`n=1`); no stream, arbitrary templates or `cache_session`. Text input is
+bounded to 8192 UTF-8 bytes and the configured model context. No implicit
+conversation storage, prefix sharing or Redis history is enabled.
+
+Authenticated `GET /v1/models` advertises the exact model SHA,
+`text_enabled` and recognized `chat_template` when available.
+`GET /health` includes available routes, tokenizer reservation, global
+batch steps, scheduled rows, multi-slot steps and cumulative engine read
+counters; those counters are not attributed to individual clients. Tokenizer,
+text output and HTTP mailbox reservations are included in the declared host
+RAM cap. An unsupported tokenizer or insufficient tokenizer budget leaves
+token-ID generation available; the optional text/chat routes refuse requests.
+Responses include generation/first-token durations including queue time.
 
 Limits: 2–4 simultaneous independent KV slots, 2–32 total outstanding
 requests (must be at least the slot count), 0–50 ms idle coalescing
 window, 128 generated token maximum, and a bounded HTTP listener. 429 is
-admission saturation; 408 is a deadline including time queued. A timeout
-does not interrupt a running kernel; the owner clears its slot on a
-safe boundary. Disconnection does not imply immediate cancellation.
-A shared engine fault fails all pending requests, requiring restart.
-No OpenAI chat/text compatibility, model downloads, background execution,
-or external serving are offered on this route.
+admission saturation; 408 is a deadline including queue and tokenizer
+work. A timeout does not interrupt a running tokenizer/kernel; the owner
+discards its output and clears its slot at a safe boundary. Disconnection
+does not imply immediate cancellation. A shared engine fault fails all
+pending requests, requiring restart. No model downloads, automatic
+background execution or external serving are offered.
 
-Windows GPU mode is experimental and requires dense Q8_0 matrices,
+Windows GPU mode is experimental: fused Q8_0, or explicit --pinned-io for the general-quant direct path. It requires
 explicit direct/prefetch/streaming, a positive GPU budget and verified
 NVRTC + builtins SHA-256 pins. Example (replace every placeholder with
 verified local values):
@@ -172,7 +193,12 @@ neuraflux serve-batch --model MODEL.gguf --sha256 MODEL_SHA256 --context 64 `
   --parallel-slots 2 --pending-limit 3 --deadline-s 120 --port 8766
 ```
 
-CPU synthetic tests use an actual CLI listener, concurrent HTTP submissions, exact greedy token/logit parity, queue and auth checks, and a real zipapp launch.
+CPU synthetic tests exercise a real CLI listener and zipapp with token,
+plain-text and recognized Yi chat HTTP requests, including concurrent
+mixed routes with exact greedy tokens, logits digests, decoded responses
+and usage compared with serial generation. Tests cover queue overload,
+deadline isolation during tokenizer or kernel work, slot reuse and
+auth/host restrictions. Real-model GPU text/chat HTTP parity and throughput require separate validation.
 
 **Measured on a 4 GiB RTX 2050:** 7B Q8_0 real authenticated HTTP throughput +80.5% (17.27 to 9.57 s for three staggered requests), with identical logits and 44.4% fewer physical SSD reads. Research-engine results: +77.2% on 13B Q8_0 and +45.6% on 34B Q4_0. These are matched serial comparisons of Neuraflux, not competitor speed claims or universal guarantees. [Methodology and scope](docs/CONTINUOUS_BATCH_BENCHMARK.md).
 

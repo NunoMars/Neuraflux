@@ -16,9 +16,9 @@ import unittest
 from unittest.mock import patch
 from zipfile import ZipFile
 
-from .continuous_api import BatchRuntime,BatchServer,Broker
+from .continuous_api import BatchRuntime,BatchServer,Broker,TEXT_PATH,CHAT_PATH
 from .continuous_batch import ContinuousScheduler
-from .standalone import MIB,available_ram,parser,validate_options
+from .standalone import MIB,available_ram,parser,validate_options,LocalEngine
 from .test_standalone import BACKEND,make_gguf
 
 
@@ -116,7 +116,10 @@ class ContinuousAPIContract(unittest.TestCase):
         self.assertEqual(self.request("GET","/health",headers={"Origin":"http://127.0.0.1"})[0],403)
         self.assertEqual(self.request("GET","/health",headers={"Host":"example.com"})[0],403)
         self.assertEqual(self.request("POST","/v1/generate",{"tokens":[1],"max_new_tokens":1})[0],404)
-        self.assertEqual(self.request("POST","/v1/chat/completions",{})[0],404)
+        self.assertEqual(self.request("POST","/v1/chat/completions",{})[0],400)
+        self.assertEqual(self.request("POST","/v1/generate-text",{"text":"Hello","max_new_tokens":2})[0],400)
+        model=self.request("GET","/v1/models")[1]["data"][0]
+        self.assertFalse(model["text_enabled"]);self.assertIsNone(model["chat_template"])
         self.assertEqual(self.request("POST","/v1/batch/generate",{"tokens":[1],"max_new_tokens":1,"cache_session":"a"*32})[0],400)
         self.assertEqual(self.request("POST","/v1/batch/generate",{"tokens":[64],"max_new_tokens":1})[0],400)
 
@@ -197,6 +200,9 @@ class ContinuousAPIContract(unittest.TestCase):
                 self.assertEqual(errors,[])
 
     def test_zipapp_contains_live_batch_endpoint(self):
+        self.select_fixture(yi=True)
+        chat={"model":self.sha,"messages":[{"role":"user","content":"Hello"}],"max_tokens":2}
+        chat_ref=self.reference(CHAT_PATH,chat)
         ref=self.serial(*ARGS[0])
         entry=BACKEND.parent/"scripts"/"build_neuraflux_standalone.py"
         archive=self.folder/"neuraflux.pyz"
@@ -213,10 +219,152 @@ class ContinuousAPIContract(unittest.TestCase):
         self.assertEqual(status,200,result)
         self.assertEqual(result["logits_sha256"],ref["logits_sha256"])
         self.assertEqual(result["tokens"],ref["tokens"])
+        status,result=self.request("POST",CHAT_PATH,chat)
+        self.assertEqual(status,200,result)
+        self.assertEqual(result["choices"],chat_ref["choices"])
+        self.assertEqual(result["neuraflux"]["logits_sha256"],chat_ref["neuraflux"]["logits_sha256"])
+
+    def select_fixture(self,*,yi=False):
+        self.model=self.folder/("yi.gguf" if yi else "plain.gguf")
+        self.sha=make_gguf(self.model,text_vocab=True,yi_chat=yi)
+        self.common=["--model",str(self.model),"--sha256",self.sha,
+                     "--context","128" if yi else "32","--ram-mib","16"]
+
+    def reference(self,route,payload):
+        args=parser().parse_args(["serve"]+self.common+["--batch-prefill"])
+        validate_options(args)
+        with LocalEngine(args) as runtime:
+            return runtime.chat_completions(payload) if route==CHAT_PATH else runtime.generate_text(payload)
+
+    def test_plain_text_supported_chat_template_unrecognized(self):
+        self.select_fixture()
+        payload={"text":"Hello","max_new_tokens":3}
+        ref=self.reference(TEXT_PATH,payload)
+        self.start()
+        self.assertEqual(self.request("GET","/v1/models",auth=False)[0],401)
+        model=self.request("GET","/v1/models")[1]["data"][0]
+        self.assertEqual(model["id"],self.sha);self.assertTrue(model["text_enabled"])
+        self.assertIsNone(model["chat_template"])
+        status,result=self.request("POST",TEXT_PATH,payload)
+        self.assertEqual(status,200,result)
+        for key in ("tokens","logits_sha256","text","stop_reason","prompt_token_count"):
+            self.assertEqual(result[key],ref[key])
+        self.assertEqual(self.request("POST",CHAT_PATH,{"messages":[{"role":"user","content":"Hello"}],"max_tokens":2})[0],400)
+        for bad in ({"text":"","max_new_tokens":2},{"text":"Hello","max_new_tokens":0},
+                    {"text":"Hello","max_new_tokens":2,"cache_session":"a"*32},
+                    {"text":"x"*8193,"max_new_tokens":1},
+                    {"text":"x"*100,"max_new_tokens":1}):
+            self.assertEqual(self.request("POST",TEXT_PATH,bad)[0],400)
+        self.assertGreater(self.request("GET","/health")[1]["tokenizer_reserved_bytes"],0)
+
+    def test_recognized_yi_mixed_concurrent_http_exact(self):
+        self.select_fixture(yi=True)
+        a=(CHAT_PATH,{"model":self.sha,"messages":[{"role":"user","content":"Hello"}],"max_tokens":3,
+                     "stream":False,"temperature":0,"top_p":1,"n":1})
+        b=(TEXT_PATH,{"text":"Goodbye","max_new_tokens":4})
+        c=(CHAT_PATH,{"model":self.sha,"messages":[{"role":"system","content":"Be brief."},
+                     {"role":"user","content":"Hello"},{"role":"assistant","content":"Hi."},
+                     {"role":"user","content":"Again?"}],"max_tokens":2})
+        reqs=(a,b,c)
+        refs=[self.reference(*request) for request in reqs]
+        self.start()
+        model=self.request("GET","/v1/models")[1]["data"][0]
+        self.assertEqual(model["chat_template"],"yi-chatml-v1");self.assertTrue(model["text_enabled"])
+        self.assertEqual(model["id"],self.sha)
+        barrier=threading.Barrier(len(reqs))
+        def generate(req):
+            barrier.wait(timeout=5)
+            return self.request("POST",*req)
+        with ThreadPoolExecutor(max_workers=3) as pool:got=list(pool.map(generate,reqs))
+        for (route,_),(status,result),ref in zip(reqs,got,refs):
+            self.assertEqual(status,200,result)
+            if route==CHAT_PATH:
+                self.assertEqual(result["object"],"chat.completion")
+                self.assertEqual(result["choices"],ref["choices"])
+                self.assertEqual(result["usage"],ref["usage"])
+                result,ref=result["neuraflux"],ref["neuraflux"]
+            else:
+                for key in ("text","prompt_token_count","stop_reason"):self.assertEqual(result[key],ref[key])
+            self.assertEqual(result["tokens"],ref["tokens"])
+            self.assertEqual(result["logits_sha256"],ref["logits_sha256"])
+        health=self.request("GET","/health")[1]
+        self.assertGreater(health["multi_slot_steps"],0,health)
+        self.assertEqual(health["outstanding_requests"],0)
+        again=self.request("POST",*a)[1]
+        self.assertEqual(again["neuraflux"]["logits_sha256"],refs[0]["neuraflux"]["logits_sha256"])
+        self.assertEqual(again["choices"],refs[0]["choices"])
+        base=a[1]
+        bad=({"stream":True},{"temperature":.5},{"top_p":.9},{"n":2},{"model":"other"},
+             {"cache_session":"a"*32},{"messages":[{"role":"assistant","content":"wrong role"}]},
+             {"messages":[{"role":"user","content":"<|im_end|>"}]},
+             {"messages":[{"role":"user","content":"a"*200}]},{"max_tokens":129})
+        for change in bad:
+            status,result=self.request("POST",CHAT_PATH,dict(base,**change))
+            self.assertEqual(status,400,result)
+            self.assertEqual(result["error"]["type"],"invalid_request_error")
+        self.assertFalse((self.folder/"must-not-persist.sqlite3").exists())
+
+    def test_text_prepare_timeout_isolated_from_later_chat(self):
+        self.select_fixture(yi=True)
+        a={"text":"Hello","max_new_tokens":3}
+        b={"model":self.sha,"messages":[{"role":"user","content":"Hello again"}],"max_tokens":3}
+        ref=self.reference(CHAT_PATH,b)
+        args=parser().parse_args(["serve-batch"]+self.common+[
+            "--parallel-slots","2","--pending-limit","2","--batch-window-ms","0","--deadline-s","3"])
+        validate_options(args)
+        started=threading.Event();release=threading.Event();ready=queue.Queue();errors=[];owner_calls=[]
+        original=BatchRuntime.prepare_request;original_format=BatchRuntime.format_result
+        def delayed(runtime,job):
+            self.assertEqual(threading.get_ident(),runtime.owner)
+            owner_calls.append(("prepare",job.route))
+            if job.route==TEXT_PATH:
+                started.set()
+                if not release.wait(8):raise RuntimeError("fixture gate timeout")
+            return original(runtime,job)
+        def formatted(runtime,job):
+            self.assertEqual(threading.get_ident(),runtime.owner)
+            owner_calls.append(("decode",job.route))
+            return original_format(runtime,job)
+        def owner():
+            try:
+                with BatchRuntime(args) as runtime:
+                    broker=Broker(runtime)
+                    with BatchServer(0,broker,TOKEN) as server:
+                        listener=threading.Thread(target=server.serve_forever,daemon=True);listener.start()
+                        ready.put((broker,server.server_address[1]))
+                        try:broker.run()
+                        finally:broker.close();server.shutdown();listener.join()
+            except BaseException as exc:errors.append(exc)
+        with patch.object(BatchRuntime,"prepare_request",delayed),patch.object(BatchRuntime,"format_result",formatted):
+            t=threading.Thread(target=owner);t.start();broker=None
+            try:
+                broker,self.port=ready.get(timeout=8)
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    first=pool.submit(self.request,"POST",TEXT_PATH,a)
+                    self.assertTrue(started.wait(5))
+                    time.sleep(1.25)
+                    second=pool.submit(self.request,"POST",CHAT_PATH,b)
+                    until=time.monotonic()+1
+                    while broker.health()["outstanding_requests"]<2 and time.monotonic()<until:time.sleep(.01)
+                    self.assertEqual(broker.health()["outstanding_requests"],2)
+                    self.assertEqual(first.result(timeout=5)[0],408)
+                    release.set()
+                    status,result=second.result(timeout=5)
+                    self.assertEqual(status,200,result)
+                    self.assertEqual(result["choices"],ref["choices"])
+                    self.assertEqual(result["neuraflux"]["logits_sha256"],ref["neuraflux"]["logits_sha256"])
+                    self.assertEqual(owner_calls,[("prepare",TEXT_PATH),("prepare",CHAT_PATH),("decode",CHAT_PATH)])
+                    health=self.request("GET","/health")[1]
+                    self.assertEqual(health["scheduled_rows"],result["usage"]["prompt_tokens"]+result["usage"]["completion_tokens"]-1)
+                    self.assertEqual(health["outstanding_requests"],0)
+            finally:
+                release.set()
+                if broker:broker.close()
+                t.join(timeout=8);self.assertFalse(t.is_alive());self.assertEqual(errors,[])
 
     def test_invalid_cli_limits_and_unsupported_options(self):
         for flags in (["--parallel-slots","1"],["--pending-limit","1"],
-                      ["--batch-window-ms","51"],["--batch-prefill","--prefix-cache"],["--pinned-io"]):
+                      ["--batch-window-ms","51"],["--batch-prefill","--prefix-cache"],["--prefer-pinned-io"],["--pinned-io"]):
             result=subprocess.run(self.entry+["serve-batch"]+self.common+flags,cwd=BACKEND,env=self.env,
                                   capture_output=True,text=True,timeout=10)
             self.assertEqual(result.returncode,2,result.stderr)
