@@ -1,19 +1,24 @@
 # Neuraflux desktop installers
 
-The Windows x64 setup bundles CPython 3.15.3, Tk and NumPy 2.6.0 with the
-Neuraflux engine and its desktop UI. No external Python installation, administrator
-permission, global PATH modification, automatic model download or cloud inference
-is required. NVIDIA CUDA/NVRTC remains optional and may need a compatible installed
-driver and SDK. The desktop UI selects a compatible local GGUF; support is not
-universal.
+## Windows x64: one setup, private runtime
 
-## Windows
+Windows Setup is a small online installer. It distributes Neuraflux's own
+source, graphical launcher, uninstall tool and license notices, **not** Microsoft
+runtime DLLs. With your consent when starting Setup, it downloads about 50 MB:
+the full official CPython 3.15.3 x64 runtime ZIP (with Tk), directly from
+python.org, and the official NumPy 2.6.0 CPython x64 wheel directly from PyPI.
+Both archives are pinned by SHA-256 and exact byte length. Setup extracts them
+into Neuraflux's own directory, verifies the real native desktop UI including
+its logo before completing, and never invokes the global Python installer.
+This means no separate Python install, registry-based Python registration,
+administrator permission or global PATH changes. Internet is required **once**
+for installation; local inference subsequently uses no cloud service.
 
-1. Download the Windows x64 Setup.exe release artifact and its SHA-256 file.
+1. Download the Windows x64 Setup.exe release artifact and SHA-256 file.
 2. Check the SHA-256 (PowerShell: `Get-FileHash .\Neuraflux-*-Setup.exe -Algorithm SHA256`).
-3. Double-click the installer. It installs this version under
-   `%LOCALAPPDATA%\Programs\Neuraflux-VERSION` and creates Start menu and desktop
-   shortcuts, as well as a per-user Installed Apps entry.
+3. Double-click Setup and accept the one-time downloads. The app is installed
+   under `%LOCALAPPDATA%\Programs\Neuraflux-VERSION`, with desktop and Start menu
+   shortcuts, and a per-user Installed Apps entry.
 4. Launch Neuraflux from its new icon.
 
 Uninstall using Windows Installed Apps or the installed `Uninstall.exe`. Close
@@ -25,12 +30,16 @@ outside the installation directory. The binary is unsigned; SmartScreen may
 display a reputation warning. Verify its origin and checksum independently;
 do not disable operating-system protection.
 
+NVIDIA CUDA/NVRTC remains optional and may need a compatible installed driver
+and SDK. No model is downloaded automatically. The application admits supported
+local GGUF architectures; support is not universal.
+
 ## Linux (x86_64)
 
 The Linux artifacts target Ubuntu 24.04 x86_64. This is a package for an ordinary
 desktop environment, not a headless server. It bundles Python 3.15.3 and NumPy,
-not the system graphics, Tcl/Tk or C runtime libraries. CUDA is not qualified
-on Linux. No model is included.
+not the system graphics, Tcl/Tk native libraries or C runtime. CUDA is not
+qualified on Linux. No model is included.
 
 * **.deb:** open the downloaded package in Ubuntu's package installer and install
   it. The system package manager handles native dependencies and may ask for
@@ -51,33 +60,53 @@ are not claimed.
 
 ## Build from source
 
-The build uses only an already installed, **standard GIL-enabled** CPython 3.15.3
-and NumPy 2.6.0. No external model or credentials are packaged. It checks version,
-architecture and the license files, copies the installed runtime and engine,
-excludes tests, user configs and model weights, and generates a SHA-256 sidecar.
-
-Windows x64: the free .NET Framework 4 C# compiler included with Windows builds
-a graphical self-extracting installer and application launcher.
+No model or credentials are packaged. Windows x64 uses the free .NET Framework
+C# compiler included with Windows; Setup itself contains no Python/NumPy runtime
+or proprietary DLLs:
 
 ```powershell
 python scripts/packaging/build_desktop_packages.py --output dist/desktop
 ```
 
-If NumPy is installed in another local Python 3.15.3 environment, pass
-`--numpy-python <path-to-python>`.
-
-Ubuntu 24.04 x86_64 desktop or CI (Tk required, Xvfb for headless build):
+Ubuntu 24.04 x86_64 (use standard GIL-enabled Python 3.15.3, Tk and Xvfb on CI):
 
 ```sh
+python -m pip install --require-hashes --no-deps -r scripts/packaging/linux-requirements.txt
 xvfb-run -a python scripts/packaging/build_desktop_packages.py --output dist/desktop
 ```
 
-The Linux builder checks native dynamic dependencies against Ubuntu's package
-database and creates both a portable tar archive and a Debian-format package
-with those dependency names. Verify package behavior in the supported image
-before putting it on a public release.
+If NumPy is installed into another local Python 3.15.3 environment, pass
+`--numpy-python <path-to-python>`. The packaged Linux native dependencies are
+resolved to actually installed Ubuntu packages before creation of the Debian
+metadata. Verify package behavior in the supported image before putting it
+on a public release.
+
+## Dependency and license provenance
+
+`scripts/packaging/licenses/PROVENANCE.json` pins official source commits,
+runtime archive URLs, sizes and SHA-256s. Setup retains the official Python and
+wheel contents at the destination, including upstream notices. The source
+license and third-party acknowledgments for CPython 3.15.3, original Tcl/Tk
+9.0.5 notices, and the exact OpenSSL 3.5.10 license are independently included
+in the setup and Linux packages. Linux builds verify those notice hashes and
+copy the NumPy wheel's unmodified license directory (including OpenBLAS, LAPACK
+and GCC runtime exception notices) and preserve any installed Tcl/Tk notices
+when including script libraries. Native libraries supplied by Ubuntu remain
+managed by Ubuntu.
+
+PyPI upstream source: https://pypi.org/project/numpy/2.6.0/#files
+CPython upstream source: https://github.com/python/cpython/tree/v3.15.3
+OpenBLAS source: https://github.com/OpenMathLib/OpenBLAS/
+GCC runtime source and exception: https://gcc.gnu.org/git/ and
+https://gcc.gnu.org/onlinedocs/libstdc++/manual/license.html
+Microsoft runtime redistribution terms:
+https://learn.microsoft.com/en-us/cpp/windows/redistributing-visual-cpp-files
+
+The Windows design avoids distributing Microsoft runtime files from a developer's
+local Python/NumPy installations. Any former offline bundle is internal-only
+and should not be published without verified redistribution rights.
 
 Branding assets: original vector icon `backend/inference_engine/gui/neuraflux-logo.svg`,
 wordmark `neuraflux-wordmark.svg`, transparent 512-pixel PNG and multi-resolution
-Windows ICO. Reproduce the raster assets with
-`python scripts/packaging/render_brand.py` using NumPy.
+Windows ICO. Reproduce raster assets with `python scripts/packaging/render_brand.py`
+using NumPy.

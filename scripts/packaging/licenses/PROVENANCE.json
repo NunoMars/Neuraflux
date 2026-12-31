@@ -1,0 +1,44 @@
+{
+  "files": {
+    "cpython-3.15.3-LICENSE.txt": {"sha256":"b0e25a78cffb43f4d92de8b61ccfa1f1f98ecbc22330b54b5251e7b6ba010231","source":"https://raw.githubusercontent.com/python/cpython/3c3c05ec04b647b404a16fc93ec6ab8bd2e1e2d3/LICENSE"},
+    "cpython-3.15.3-third-party-notices.rst": {"sha256":"0d4c04850f7320219853c3c9d20cf9d2c6916524030e147f220f2b96b5ae8aeb","source":"https://raw.githubusercontent.com/python/cpython/3c3c05ec04b647b404a16fc93ec6ab8bd2e1e2d3/Doc/license.rst"},
+    "cpython-3.15.3-windows-LICENSE.txt": {"sha256":"935cf13e19f8c31b497d20b05d73623431a226b230c3599bc30fa3348979bc68","source":"https://www.python.org/ftp/python/3.15.3/python-3.15.3-amd64.zip","entry":"LICENSE.txt"},
+    "openssl-3.5.10-LICENSE.txt": {"sha256":"7d5450cb2d142651b8afa315b5f238efc805dad827d91ba367d8516bc9d49e7a","source":"https://raw.githubusercontent.com/openssl/openssl/938b2b47eb2a7c2d12fd0f23aa14b560249883ca/LICENSE.txt"},
+    "tcl-9.0.5-license.terms": {"sha256":"41613eabfc08921a7da9c4bfd7f3ce5d5406f55214b253d89f392ed86eebeb8f","source":"https://www.python.org/ftp/python/3.15.3/python-3.15.3-amd64.exe","extracted_entry":"tcl/libtcl9.0.5.zip!tcl_library/license.terms"},
+    "tk-9.0.5-license.terms": {"sha256":"0d1e4405f6273f091732764ed89b57066be63ce64869be6c71ea337dc4f2f9b5","source":"https://www.python.org/ftp/python/3.15.3/python-3.15.3-amd64.exe","extracted_entry":"tcl/libtk9.0.5.zip!tk_library/license.terms"}
+  },
+  "runtime_inputs": {
+    "python_windows_x64": {
+      "source_manifest":"https://www.python.org/ftp/python/3.15.3/windows-3.15.3.json",
+      "url":"https://www.python.org/ftp/python/3.15.3/python-3.15.3-amd64.zip",
+      "sha256":"dbc2e800084e725942726e67cc8d9e65574b3c8287f3f09bb89429a8ac284307",
+      "bytes":35843172
+    },
+    "python_windows_original_installer": {
+      "url":"https://www.python.org/ftp/python/3.15.3/python-3.15.3-amd64.exe",
+      "sha256":"fe13ff24929b14629d05df373260205465162c847e940ecd00afe7a30b182403",
+      "bytes":35859152,
+      "authenticode":"Python Software Foundation, Valid on verification host"
+    },
+    "numpy_windows_x64": {
+      "url":"https://files.pythonhosted.org/packages/5d/0f/5648117945a8b89ded72d2abf3a11e7911854659246d932996c332f8b4a1/numpy-2.6.0-cp315-cp315-win_amd64.whl",
+      "sha256":"002ad0765dbfce4f8e3320583656825fd1c20e436d4988ee4d23a9cdf6d61a7f",
+      "bytes":14278311
+    },
+    "numpy_linux_x64": {
+      "url":"https://files.pythonhosted.org/packages/81/dd/fba2ed4157ceb7698c2f52fb5449a016cb6d67c94d164731e7e8a47384b1/numpy-2.6.0-cp315-cp315-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
+      "sha256":"a4dee695afd03c6d593db7aed91dfbfae00b7eb3d4381cf3ce3e751291f08213",
+      "bytes":16392487
+    },
+    "numpy_source": {
+      "url":"https://files.pythonhosted.org/packages/fd/66/434d5e79011b6858131da5fe68ec436187e4524c5448d8b070ecfa4b7088/numpy-2.6.0.tar.gz",
+      "sha256":"6fcc9ec1756182441386a98badcdda90f3f4146b80732bbb8dd0f46e2e5ac42f"
+    }
+  },
+  "notes": {
+    "windows":"Setup distributes only Neuraflux, setup code, and notices; Python and NumPy are fetched directly from upstream at install time, with pinned SHA-256 and length. No Microsoft runtime DLL is distributed in Neuraflux Setup.",
+    "openssl":"The pinned source commit has LICENSE.txt. A NOTICE file was not found at the tagged path. CPython's official third-party notices also include the OpenSSL terms.",
+    "numpy":"Unmodified wheel distribution includes its own dist-info/licenses, including OpenBLAS, LAPACK, GCC Runtime Library Exception, and Microsoft object-code terms where applicable. Linux package preserves those exact installed license files.",
+    "microsoft":"https://learn.microsoft.com/en-us/cpp/windows/redistributing-visual-cpp-files"
+  }
+}

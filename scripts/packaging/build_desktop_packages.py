@@ -1,4 +1,4 @@
-"""Build offline Neuraflux app installers from a local CPython + NumPy.
+"""Build Neuraflux online Windows Setup and offline Ubuntu packages.
 
 Inputs must already be installed on the build host. No downloads, model files,
 user config or credentials are bundled. Produces Windows setup EXE or Linux
@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import shutil
 import stat
 import subprocess
@@ -39,39 +40,62 @@ def version():
     return tomllib.loads((ROOT/"pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
 
 
+def verify_notices(stage):
+    root=SCRIPTS/"licenses"
+    manifest=json.loads((root/"PROVENANCE.json").read_bytes())
+    for name,value in manifest["files"].items():
+        path=root/name
+        if hashlib.sha256(path.read_bytes()).hexdigest()!=value["sha256"]:raise RuntimeError(f"License hash mismatch: {name}")
+    copy_filtered(root,stage/"third-party-notices")
+    return manifest
+
+
+def app_payload(stage,packages):
+    packages.mkdir(parents=True,exist_ok=True)
+    app=packages/"inference_engine";app.mkdir()
+    for module in ENGINE.glob("*.py"):
+        if not module.name.startswith("test_"):shutil.copy2(module,app/module.name)
+    copy_filtered(ENGINE/"gui",app/"gui")
+    for filename in ("LICENSE","NOTICE","README.md"):
+        shutil.copy2(ROOT/filename,stage/filename)
+    shutil.copy2(ENGINE/"gui/neuraflux-logo.ico",stage/"neuraflux-logo.ico")
+    shutil.copy2(ENGINE/"gui/neuraflux-logo.png",stage/"neuraflux-logo.png")
+    verify_notices(stage)
+
+
 def runtime(stage,numpy_python):
+    """Linux-only local runtime bundle; Windows never redistributes downloaded DLLs."""
     import sysconfig
+    if not sys.platform.startswith("linux"):raise RuntimeError("Only Linux builds bundle an existing runtime.")
     if sysconfig.get_config_var("Py_GIL_DISABLED")==1:raise RuntimeError("The tested packaging build uses standard CPython, not the free-threaded ABI.")
     base=Path(sys.base_prefix)
     if sys.version_info[:3]!=(3,15,3):raise RuntimeError("The tested packaging build requires Python 3.15.3.")
-    name=platform.machine().lower()
-    if name not in ("amd64","x86_64"):raise RuntimeError("This installer only targets x86_64.")
-    if sys.platform=="win32":
-        target=stage/"runtime"
-        target.mkdir()
-        for f in base.iterdir():
-            if f.is_file() and (f.suffix.lower() in (".dll",".exe") or f.name=="LICENSE.txt"):
-                shutil.copy2(f,target/f.name)
-        for folder in ("DLLs","tcl"):
-            copy_filtered(base/folder,target/folder)
-        copy_filtered(base/"Lib",target/"Lib",{"site-packages","test","tests","idlelib","tkinter/test","ensurepip","venv","pydoc_data"})
-        packages=target/"Lib/site-packages"
-    elif sys.platform.startswith("linux"):
-        target=stage/"runtime"
-        (target/"bin").mkdir(parents=True)
-        py=base/"bin/python3.15"
-        if not py.is_file():raise RuntimeError("Python runtime prefix must have bin/python3.15.")
-        shutil.copy2(py,target/"bin/python3.15")
-        (target/"lib").mkdir()
-        stdlib=base/"lib/python3.15"
-        copy_filtered(stdlib,target/"lib/python3.15",{"site-packages","test","tests","idlelib","ensurepip","venv","pydoc_data"})
-        for lib in (base/"lib").glob("libpython3.15*.so*"):
-            if lib.is_file():shutil.copy2(lib,target/"lib"/lib.name)
-        for folder in ("lib/tcl8.6","lib/tk8.6","lib/tcl9.0","lib/tk9.0","share/tcltk"):
-            if (base/folder).is_dir():copy_filtered(base/folder,target/folder)
-        if (base/"LICENSE.txt").exists():shutil.copy2(base/"LICENSE.txt",target/"LICENSE.txt")
-        packages=target/"lib/python3.15/site-packages"
-    else:raise RuntimeError("Build on Windows or Linux.")
+    if platform.machine().lower() not in ("amd64","x86_64"):raise RuntimeError("Only x86_64 is qualified.")
+    target=stage/"runtime"
+    (target/"bin").mkdir(parents=True)
+    py=base/"bin/python3.15"
+    if not py.is_file():raise RuntimeError("Python runtime prefix must have bin/python3.15.")
+    shutil.copy2(py,target/"bin/python3.15")
+    (target/"lib").mkdir()
+    stdlib=base/"lib/python3.15"
+    copy_filtered(stdlib,target/"lib/python3.15",{"site-packages","test","tests","idlelib","ensurepip","venv","pydoc_data"})
+    for lib in (base/"lib").glob("libpython3.15*.so*"):
+        if lib.is_file():shutil.copy2(lib,target/"lib"/lib.name)
+    # Native Tcl/Tk is supplied by the Ubuntu package manager. If a Python
+    # installation includes Tcl/Tk scripts under its prefix, include them only
+    # with the exact installed license terms, not guessed version notices.
+    for folder in ("lib/tcl8.6","lib/tk8.6","lib/tcl9.0","lib/tk9.0","share/tcltk"):
+        source=base/folder
+        if source.is_dir():
+            notices=[p for p in source.rglob("*") if p.is_file() and p.name.lower() in ("license.terms","license","license.txt","copyright")]
+            if not notices:raise RuntimeError(f"Bundled Tcl/Tk scripts have no local license terms: {folder}")
+            copy_filtered(source,target/folder)
+    # Core source license is pinned and mandatory even when setup-python's
+    # installed Linux prefix has no LICENSE.txt.
+    official=SCRIPTS/"licenses/cpython-3.15.3-LICENSE.txt"
+    shutil.copy2(official,target/"LICENSE.txt")
+    if (base/"LICENSE.txt").exists():shutil.copy2(base/"LICENSE.txt",target/"installed-runtime-LICENSE.txt")
+    packages=target/"lib/python3.15/site-packages"
     packages.mkdir(parents=True,exist_ok=True)
     metadata=run(numpy_python,"-I","-c","import json,numpy; from pathlib import Path; print(json.dumps({'version':numpy.__version__,'site':str(Path(numpy.__file__).resolve().parent.parent)}))",capture_output=True,text=True)
     numpy=json.loads(metadata.stdout)
@@ -81,19 +105,9 @@ def runtime(stage,numpy_python):
     if not dirs[0].is_dir() or not any(p.name.endswith(".dist-info") for p in dirs):raise RuntimeError("NumPy package or license metadata missing.")
     for src in dirs:
         if src.is_dir():copy_filtered(src,packages/src.name)
-    app=packages/"inference_engine"
-    app.mkdir()
-    for module in ENGINE.glob("*.py"):
-        if not module.name.startswith("test_"):shutil.copy2(module,app/module.name)
-    copy_filtered(ENGINE/"gui",app/"gui")
-    for filename in ("LICENSE","NOTICE","README.md"):
-        shutil.copy2(ROOT/filename,stage/filename)
-    shutil.copy2(ENGINE/"gui/neuraflux-logo.ico",stage/"neuraflux-logo.ico")
-    shutil.copy2(ENGINE/"gui/neuraflux-logo.png",stage/"neuraflux-logo.png")
-    # Require explicit license notices, not only file listing claims.
     if not any((packages/"numpy-2.6.0.dist-info").rglob("*LICENSE*")):raise RuntimeError("NumPy license not bundled.")
+    app_payload(stage,packages)
     return target
-
 
 def zip_payload(stage,dest):
     with zipfile.ZipFile(dest,"w",zipfile.ZIP_DEFLATED,compresslevel=5) as z:
@@ -112,8 +126,11 @@ def build_windows(stage,output,temp):
     common=[csc,"/nologo","/optimize+","/target:winexe","/platform:x64",f"/win32icon:{icon}",*refs]
     run(*common,f"/out:{stage/'Neuraflux.exe'}",launcher)
     run(*common,f"/out:{stage/'Uninstall.exe'}",setup)
-    # Compiled executable is local, with no privileged operations or model requests.
-    run(stage/"Neuraflux.exe","--smoke-test")
+    # Windows Setup embeds only our sources, icon, launcher and legal notices.
+    # CPython and NumPy (including their Microsoft DLLs) are downloaded by each
+    # recipient directly from upstream and are never included in our EXE.
+    forbidden=[p for p in stage.rglob("*") if p.is_file() and p.suffix.lower() in (".dll",".pyd",".whl") or p.is_file() and p.name.lower() in ("python.exe","pythonw.exe")]
+    if forbidden:raise RuntimeError(f"Unexpected third-party binary in Windows payload: {forbidden}")
     payload=temp/"payload.zip";zip_payload(stage,payload)
     dest=output/f"Neuraflux-{version()}-windows-x64-Setup.exe"
     if dest.exists():raise FileExistsError(dest)
@@ -126,6 +143,8 @@ def linux_dependencies(stage):
     # Debian package names from the Python version.
     env=dict(os.environ,LD_LIBRARY_PATH=str(stage/"runtime/lib"))
     known=set()
+    package_re=re.compile(r"^[a-z0-9][a-z0-9+.-]*(?::[a-z0-9][a-z0-9-]*)?$")
+    verified=set()
     files=[stage/"runtime/bin/python3.15"]
     files.extend(p for p in (stage/"runtime/lib").rglob("*") if p.is_file() and (".so" in p.name))
     for file in files:
@@ -139,8 +158,22 @@ def linux_dependencies(stage):
             for candidate in (path,str(Path(path).resolve()),path.replace("/usr/lib/","/lib/",1),path.replace("/lib/","/usr/lib/",1)):
                 query=subprocess.run(["dpkg-query","-S",candidate],capture_output=True,text=True)
                 if query.returncode==0:
-                    owners=query.stdout.splitlines()[0].split(": ",1)[0].split(", ")
-                    break
+                    found=[]
+                    for row in query.stdout.splitlines():
+                        fields=row.split(": ",1)
+                        if len(fields)!=2 or not fields[1].startswith("/"):continue
+                        if fields[1]!=candidate and Path(fields[1]).resolve()!=Path(path).resolve():continue
+                        proposed=fields[0].split(", ")
+                        for owner in proposed:
+                            if not package_re.fullmatch(owner):continue
+                            if owner not in verified:
+                                status=subprocess.run(["dpkg-query","-W","-f=${db:Status-Abbrev}",owner],capture_output=True,text=True)
+                                if status.returncode or not status.stdout.startswith("ii"):continue
+                                verified.add(owner)
+                            found.append(owner)
+                    if found:
+                        owners=found
+                        break
             if owners is None:raise RuntimeError(f"No installed Debian package owns {path}")
             known.update(owner.split(":")[0] for owner in owners)
     if "libc6" not in known:raise RuntimeError("Could not establish libc dependency.")
@@ -194,8 +227,12 @@ def main():
     args.output.mkdir(parents=True,exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="neuraflux-desktop-build-") as work:
         temp=Path(work);stage=temp/"app";stage.mkdir()
-        runtime(stage,args.numpy_python.resolve())
-        result=build_windows(stage,args.output,temp) if sys.platform=="win32" else build_linux(stage,args.output,temp)
+        if sys.platform=="win32":
+            app_payload(stage,stage/"runtime/Lib/site-packages")
+            result=build_windows(stage,args.output,temp)
+        else:
+            runtime(stage,args.numpy_python.resolve())
+            result=build_linux(stage,args.output,temp)
         for file in result:
             h=hashlib.file_digest(file.open("rb"),"sha256").hexdigest()
             print(f"{h}  {file.name}",flush=True)
