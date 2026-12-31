@@ -309,7 +309,8 @@ class StandaloneTest(unittest.TestCase):
         self.assertEqual(out1.read_bytes(), out2.read_bytes())
         with ZipFile(out1) as archive:
             self.assertNotIn("inference_engine/test_standalone.py", archive.namelist())
-            self.assertTrue(all(name.endswith(".py") for name in archive.namelist()))
+            self.assertEqual({name for name in archive.namelist() if not name.endswith(".py")},
+                             {"inference_engine/gui/index.html", "inference_engine/gui/app.js", "inference_engine/gui/style.css"})
             self.assertIn("inference_engine/native_half_cuda.py", archive.namelist())
             self.assertIn("inference_engine/token_graph_cuda.py", archive.namelist())
             self.assertIn("inference_engine/bundle_graph_cuda.py", archive.namelist())

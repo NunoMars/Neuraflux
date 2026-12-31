@@ -7,7 +7,11 @@ permissions:
   contents: read
 jobs:
   test:
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     env:
       PYTHONPATH: backend
@@ -24,6 +28,6 @@ jobs:
       - name: Verify source hashes
         run: python -c "import json, hashlib, pathlib; m=json.loads(pathlib.Path('SOURCE_MANIFEST.json').read_bytes()); assert all(hashlib.sha256(pathlib.Path(p).read_bytes()).hexdigest()==h for p,h in m.items())"
       - name: Run standalone tests
-        run: python -m unittest inference_engine.test_standalone inference_engine.test_spm_tokenizer_contract
+        run: python -m unittest inference_engine.test_standalone inference_engine.test_spm_tokenizer_contract inference_engine.test_gui
       - name: Build offline zipapp
         run: python scripts/build_neuraflux_standalone.py neuraflux.pyz

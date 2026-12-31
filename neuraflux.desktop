@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=Neuraflux Local Studio
+Comment=Start a verified local GGUF language model
+Exec=neuraflux-gui
+Terminal=false
+Type=Application
+Categories=Development;Science;

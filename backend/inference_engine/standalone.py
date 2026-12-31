@@ -9,6 +9,7 @@ import ctypes
 from dataclasses import asdict
 import hashlib
 import hmac
+from importlib.resources import files
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
@@ -464,10 +465,11 @@ class LocalServer(HTTPServer):
     allow_reuse_address = False
     request_queue_size = 1
 
-    def __init__(self, port, engine, token):
+    def __init__(self, port, engine, token, *, gui=False):
         super().__init__(("127.0.0.1", port), Handler)
         self.engine = engine
         self.token = token.encode("ascii")
+        self.gui = gui
 
     def get_request(self):
         sock, address = super().get_request()
@@ -496,9 +498,16 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
         self.close_connection = True
 
-    def authenticated(self):
-        port = self.server.server_address[1]
-        if self.headers.get_all("Host") != [f"127.0.0.1:{port}"] or self.headers.get("Origin") is not None:
+    def local_host(self):
+        return self.headers.get_all("Host") == [f"127.0.0.1:{self.server.server_address[1]}"]
+
+    def authenticated(self, *, gui=False):
+        origin = self.headers.get_all("Origin")
+        local_origin = f"http://127.0.0.1:{self.server.server_address[1]}"
+        # Browser access is confined to the separate explicit /gui routes.
+        # The original API continues to reject all browser Origin headers.
+        origin_ok = not origin if not gui else (origin == [local_origin] if self.command == "POST" else origin in (None, [local_origin]))
+        if not self.local_host() or not origin_ok:
             self.reply(403, {"error": "local host required"})
             return False
         auth = self.headers.get_all("Authorization")
@@ -507,7 +516,58 @@ class Handler(BaseHTTPRequestHandler):
             return False
         return True
 
+    def gui_asset(self, name, mime):
+        if not self.local_host() or self.headers.get_all("Origin") not in (None, [f"http://127.0.0.1:{self.server.server_address[1]}"]):
+            self.reply(403, {"error": "local host required"})
+            return
+        payload = files("inference_engine").joinpath("gui", name).read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(payload)
+        self.close_connection = True
+
+    def gui_status(self):
+        runtime = self.server.engine
+        if runtime.failed:
+            self.reply(503, {"status": "faulted"})
+            return
+        args = runtime.args
+        try:
+            runtime.guard()
+            host_available = available_ram()/MIB
+        except (MemoryError, RuntimeError, OSError):
+            self.reply(503, {"error": "hardware or model guard failed; restart or inspect the console"})
+            return
+        self.reply(200, {"status": "ready", "model": args.model.name, "model_sha256": args.sha256,
+                         "backend": args.backend, "platform": sys.platform, "context": runtime.engine.cfg.context,
+                         "vocabulary": runtime.engine.cfg.vocab, "max_output": MAX_OUTPUT, "max_body": MAX_BODY,
+                         "ram_budget_mib": args.ram_mib, "host_reserve_mib": args.reserve_ram_mib,
+                         "gpu_budget_mib": args.gpu_mib, "host_available_mib": host_available,
+                         "gpu_peak_payload_bytes": runtime.device.peak if runtime.device is not None else None,
+                         "deadline_s": args.deadline_s, "setup_s": runtime.setup_s,
+                         "text_enabled": not getattr(args, "lookup", False), "placement": runtime.placement})
+
     def do_GET(self):
+        if self.server.gui:
+            assets = {"/": ("index.html", "text/html; charset=utf-8"),
+                      "/gui/": ("index.html", "text/html; charset=utf-8"),
+                      "/gui/app.js": ("app.js", "text/javascript; charset=utf-8"),
+                      "/gui/style.css": ("style.css", "text/css; charset=utf-8")}
+            if self.path in assets:
+                self.gui_asset(*assets[self.path])
+                return
+            if self.path == "/gui/status":
+                if self.authenticated(gui=True):
+                    self.gui_status()
+                return
         if not self.authenticated():
             return
         if self.path != "/health":
@@ -518,9 +578,10 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(200, {"status": "ready", "mode": "greedy_token_ids", "backend": self.server.engine.args.backend})
 
     def do_POST(self):
-        if not self.authenticated():
+        gui = self.server.gui and self.path in ("/gui/generate", "/gui/generate-text")
+        if not self.authenticated(gui=gui):
             return
-        if self.path not in ("/v1/generate","/v1/generate-text"):
+        if not gui and self.path not in ("/v1/generate","/v1/generate-text"):
             self.reply(404, {"error": "route not found"})
             return
         if self.headers.get_all("Content-Type") != ["application/json"] or self.headers.get("Transfer-Encoding") is not None:
@@ -539,7 +600,7 @@ class Handler(BaseHTTPRequestHandler):
             if len(raw) != size:
                 raise ValueError("incomplete request body")
             payload = parse_json(raw.decode("utf-8"))
-            result = (self.server.engine.generate_text(payload) if self.path=="/v1/generate-text" else self.server.engine.generate(payload))
+            result = (self.server.engine.generate_text(payload) if self.path in ("/v1/generate-text", "/gui/generate-text") else self.server.engine.generate(payload))
         except (ValueError, UnicodeError, RecursionError, TimeoutError):
             if self.server.engine.failed:
                 self.reply(503, {"error": "generation failed; restart required"})
@@ -561,6 +622,7 @@ class Handler(BaseHTTPRequestHandler):
 def parser():
     p = argparse.ArgumentParser(prog="neuraflux", description="Neuraflux local research engine (GGUF token IDs)")
     subs = p.add_subparsers(dest="cmd", required=True)
+    subs.add_parser("gui-launch", help="open the optional desktop launcher (Tk requires a graphical desktop)")
     for cmd in ("inspect", "generate", "serve"):
         sub = subs.add_parser(cmd)
         sub.add_argument("--model", required=True)
@@ -590,11 +652,15 @@ def parser():
     source.add_argument("--text", help="ordinary raw text; supported Llama/SentencePiece vocabulary only")
     subs.choices["generate"].add_argument("--max-new-tokens", type=int, required=True)
     subs.choices["serve"].add_argument("--port", type=int, default=8765)
+    subs.choices["serve"].add_argument("--gui", action="store_true", help="enable the local browser interface (same model and token; no external access)")
     return p
 
 
 def main(argv=None):
     args = parser().parse_args(argv)
+    if args.cmd == "gui-launch":
+        from .desktop_launcher import main as launch_gui
+        return launch_gui()
     try:
         validate_options(args)
         if args.cmd == "inspect":
@@ -615,8 +681,10 @@ def main(argv=None):
             if args.cmd == "generate":
                 print(json.dumps(runtime.generate_text(payload) if args.text is not None else runtime.generate(payload), allow_nan=False))
             else:
-                with LocalServer(args.port, runtime, token) as server:
+                with LocalServer(args.port, runtime, token, gui=args.gui) as server:
                     print(f"Neuraflux ready on http://127.0.0.1:{args.port}", file=sys.stderr, flush=True)
+                    if args.gui:
+                        print(f"Open http://127.0.0.1:{args.port}/gui/ in your browser. The token stays in the terminal environment.", file=sys.stderr, flush=True)
                     server.serve_forever()
         return 0
     except KeyboardInterrupt:

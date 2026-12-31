@@ -1,0 +1,166 @@
+"""CPU-only GUI, origin/bearer, packaging and launcher contract tests."""
+import http.client
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+from zipfile import ZipFile
+
+from .desktop_launcher import engine_ready, free_port, launch_command
+from .standalone import MIB, available_ram
+from .test_standalone import BACKEND, ROOT, make_gguf
+
+TOKEN="test-token_123456789012345678901234567890"
+
+class GuiTest(unittest.TestCase):
+    def setUp(self):
+        if available_ram()<4352*MIB:self.skipTest("physical host reserve unavailable")
+        self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
+        self.model=Path(self.tmp.name)/"synthetic-text.gguf"
+        self.sha=make_gguf(self.model,text_vocab=True)
+        self.port=free_port();self.origin=f"http://127.0.0.1:{self.port}"
+        self.proc=None
+
+    def start(self,*,gui=True,entry=None):
+        cmd=(entry or [sys.executable,"-m","inference_engine.standalone"])+["serve","--model",str(self.model),"--sha256",self.sha,"--context","16","--ram-mib","8","--port",str(self.port)]
+        if gui:cmd.append("--gui")
+        env=dict(os.environ,NEURAFLUX_API_TOKEN=TOKEN)
+        self.proc=subprocess.Popen(cmd,cwd=BACKEND,env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+        self.addCleanup(self.stop)
+        deadline=time.monotonic()+15
+        while time.monotonic()<deadline:
+            if self.proc.poll() is not None:self.fail(self.proc.communicate()[1])
+            if engine_ready(self.port,TOKEN):return
+            time.sleep(.1)
+        self.fail("server was not ready")
+
+    def stop(self):
+        if self.proc:
+            self.proc.terminate()
+            self.proc.communicate(timeout=10)
+            self.proc=None
+
+    def request(self,path,*,method="GET",token=TOKEN,origin=None,body=None,host=None):
+        conn=http.client.HTTPConnection("127.0.0.1",self.port,timeout=10)
+        try:
+            headers={}
+            if token:headers["Authorization"]="Bearer "+token
+            if origin is not None:headers["Origin"]=origin
+            if host:headers["Host"]=host
+            if body is not None:
+                headers["Content-Type"]="application/json";body=json.dumps(body).encode()
+            conn.request(method,path,body=body,headers=headers)
+            r=conn.getresponse();return r.status,dict(r.getheaders()),r.read()
+        finally:conn.close()
+
+    def test_gui_security_and_real_generation(self):
+        self.start()
+        status,headers,html=self.request("/gui/",token=None)
+        self.assertEqual(status,200);self.assertIn(b"Local Studio",html)
+        self.assertIn("frame-ancestors 'none'",headers["Content-Security-Policy"])
+        self.assertEqual(headers["Cache-Control"],"no-store")
+        for path,mime in [("/gui/app.js","text/javascript"),("/gui/style.css","text/css")]:
+            status,headers,body=self.request(path,token=None)
+            self.assertEqual(status,200);self.assertIn(mime,headers["Content-Type"]);self.assertNotIn(TOKEN.encode(),body)
+        self.assertEqual(self.request("/gui/",host="evil.invalid",token=None)[0],403)
+        self.assertEqual(self.request("/gui/",origin="http://evil.invalid",token=None)[0],403)
+        self.assertEqual(self.request("/gui/status",token=None)[0],401)
+        self.assertEqual(self.request("/gui/status",origin="http://evil.invalid")[0],403)
+        data=json.loads(self.request("/gui/status")[2]);self.assertEqual(data["model"],self.model.name);self.assertEqual(data["model_sha256"],self.sha)
+        self.assertIsNone(data["gpu_peak_payload_bytes"]);self.assertGreater(data["host_available_mib"],0)
+        body={"text":"Hello","max_new_tokens":2}
+        for origin,token,expected in [(None,TOKEN,403),("http://evil.invalid",TOKEN,403),(self.origin,None,401)]:
+            self.assertEqual(self.request("/gui/generate-text",method="POST",origin=origin,token=token,body=body)[0],expected)
+        self.assertEqual(self.request("/v1/generate-text",method="POST",origin=self.origin,body=body)[0],403)
+        self.assertEqual(self.request("/gui/generate-text",method="OPTIONS",origin="http://evil.invalid")[0],405)
+        status,headers,raw=self.request("/gui/generate-text",method="POST",origin=self.origin,body=body)
+        self.assertEqual(status,200,raw);result=json.loads(raw);self.assertEqual(result["model_sha256"],self.sha);self.assertGreater(len(result["tokens"]),0);self.assertIsInstance(result["text"],str);self.assertIsNone(result["gpu_peak_payload_bytes"])
+        self.assertNotIn("Access-Control-Allow-Origin",headers)
+        status,_,raw=self.request("/gui/generate",method="POST",origin=self.origin,body={"tokens":[1,2],"max_new_tokens":2});self.assertEqual(status,200,raw)
+        # Browser endpoint and original API both use the same engine, without altering outputs.
+        original=json.loads(self.request("/v1/generate-text",method="POST",body=body)[2]);self.assertEqual(original["tokens"],result["tokens"]);self.assertEqual(original["logits_sha256"],result["logits_sha256"])
+        self.assertEqual(self.request("/gui/generate",method="POST",origin=self.origin,body={"model":"../../etc/passwd","tokens":[1],"max_new_tokens":1})[0],400)
+
+    def test_gui_opt_in_only(self):
+        self.start(gui=False)
+        self.assertEqual(self.request("/gui/",token=None)[0],401)
+        self.assertEqual(self.request("/gui/status")[0],404)
+        self.assertEqual(self.request("/gui/generate",method="POST",origin=self.origin,body={"tokens":[1],"max_new_tokens":1})[0],403)
+
+    def test_zipapp_contains_and_serves_assets(self):
+        artifact=Path(self.tmp.name)/"neuraflux.pyz"
+        out=subprocess.run([sys.executable,str(ROOT/"scripts/build_neuraflux_standalone.py"),str(artifact)],capture_output=True,text=True,timeout=20)
+        self.assertEqual(out.returncode,0,out.stderr)
+        with ZipFile(artifact) as zip:
+            for name in ("gui/index.html","gui/app.js","gui/style.css","desktop_launcher.py"):
+                self.assertIn("inference_engine/"+name,zip.namelist())
+        self.start(entry=[sys.executable,str(artifact)])
+        self.assertEqual(self.request("/gui/",token=None)[0],200)
+        self.assertEqual(self.request("/gui/app.js",token=None)[0],200)
+        self.assertEqual(self.request("/gui/status")[0],200)
+
+    def test_launcher_command_real_engine(self):
+        cmd=launch_command(str(self.model),self.sha,16,8,port=self.port)
+        self.assertIn("--gui",cmd);self.assertNotIn(TOKEN,cmd)
+        with self.assertRaises(ValueError):launch_command(str(self.model),"not a checksum",16,8)
+        with self.assertRaises(ValueError):launch_command(str(self.model),self.sha,4097,8)
+        env=dict(os.environ,NEURAFLUX_API_TOKEN=TOKEN,PYTHONPATH=str(BACKEND))
+        self.proc=subprocess.Popen(cmd,cwd=ROOT,env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True);self.addCleanup(self.stop)
+        deadline=time.monotonic()+15
+        while time.monotonic()<deadline:
+            if self.proc.poll() is not None:self.fail(self.proc.communicate()[1])
+            if engine_ready(self.port,TOKEN):break
+            time.sleep(.1)
+        else:self.fail("launcher engine not ready")
+        self.assertEqual(self.request("/gui/status")[0],200)
+
+    def test_desktop_widget_flow_if_display_available(self):
+        # Exercise the actual Tk widgets without displaying a window, or skip in headless CI.
+        try:
+            import tkinter as tk
+            from tkinter import ttk
+            window=tk.Tk();window.withdraw()
+        except Exception as exc:self.skipTest(f"Tk graphical display unavailable: {exc}")
+        opened=[];errors=[];finished=[]
+        def drive():
+            try:
+                frame=window.winfo_children()[0]
+                buttons={str(w.cget("text")):w for w in frame.winfo_children() if isinstance(w,ttk.Button)}
+                entries=[w for w in frame.winfo_children() if isinstance(w,ttk.Entry) and not isinstance(w,ttk.Combobox)]
+                model_button=[w for w in frame.winfo_children() if isinstance(w,ttk.Button) and w.cget("text")=="Browse…"][0]
+                model_button.invoke()
+                self.assertEqual(entries[0].get(),str(self.model))
+                entries[1].insert(0,self.sha)
+                entries[2].delete(0,"end");entries[2].insert(0,"16")
+                entries[3].delete(0,"end");entries[3].insert(0,"8")
+                buttons["Start local studio"].invoke()
+                def inspect():
+                    if opened:
+                        self.assertRegex(opened[0],r"^http://127\.0\.0\.1:\d+/gui/$")
+                        self.assertEqual(str(buttons["Copy access token"].cget("state")),"normal")
+                        self.assertEqual(str(buttons["Stop engine"].cget("state")),"normal")
+                        buttons["Stop engine"].invoke();finished.append(True);window.after(1000,window.destroy)
+                    elif not finished:window.after(150,inspect)
+                window.after(150,inspect)
+            except BaseException as exc:
+                errors.append(exc);cancel_window()
+        def cancel_window():
+            for frame in window.winfo_children():
+                for widget in frame.winfo_children():
+                    if isinstance(widget,ttk.Button) and widget.cget("text")=="Stop engine":widget.invoke()
+            window.after(1000,window.destroy)
+        def timeout():
+            if not finished:errors.append(RuntimeError("desktop launcher did not reach ready state"));cancel_window()
+        window.after(100,drive);window.after(15000,timeout)
+        with patch("tkinter.Tk",return_value=window),patch("tkinter.filedialog.askopenfilename",return_value=str(self.model)),patch("tkinter.messagebox.showerror",side_effect=lambda *a:errors.append(RuntimeError(str(a)))),patch("webbrowser.open_new_tab",side_effect=lambda url:opened.append(url) or True):
+            from .desktop_launcher import main
+            self.assertEqual(main(),0)
+        if errors:raise errors[0]
+        self.assertTrue(finished)
+
+if __name__=="__main__":unittest.main()

@@ -1,18 +1,22 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "neuraflux"
-version = "0.9.3"
+version = "0.9.4"
 description = "Experimental local GGUF execution engine across CPU, GPU, RAM and storage"
 readme = "README.md"
 requires-python = ">=3.15"
 dependencies = ["numpy>=2.6.0"]
-license = {file = "LICENSE"}
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
 
 [project.scripts]
 neuraflux = "inference_engine.standalone:main"
+
+[project.gui-scripts]
+neuraflux-gui = "inference_engine.desktop_launcher:main"
 
 [tool.setuptools]
 package-dir = {"" = "backend"}
@@ -20,3 +24,6 @@ package-dir = {"" = "backend"}
 [tool.setuptools.packages.find]
 where = ["backend"]
 include = ["inference_engine*"]
+
+[tool.setuptools.package-data]
+inference_engine = ["gui/*.html", "gui/*.js", "gui/*.css"]

@@ -12,7 +12,7 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 MODULES = (
     "__init__.py", "runtime.py", "quant.py", "packed.py", "gguf.py",
     "gguf_direct.py", "cuda.py", "quant_cuda.py", "warp_cuda.py", "resident_cuda.py",
-    "graph_cuda.py", "native_half_cuda.py", "aligned_q4_cuda.py", "token_graph_cuda.py", "bundle_graph_cuda.py", "spm_tokenizer.py", "adapter_gguf.py", "resident_adapter_cuda.py", "speculative.py", "q8_batch_cuda.py", "q8_batch_gguf.py", "alternating_disk_gguf.py", "standalone.py",
+    "graph_cuda.py", "native_half_cuda.py", "aligned_q4_cuda.py", "token_graph_cuda.py", "bundle_graph_cuda.py", "spm_tokenizer.py", "adapter_gguf.py", "resident_adapter_cuda.py", "speculative.py", "q8_batch_cuda.py", "q8_batch_gguf.py", "alternating_disk_gguf.py", "standalone.py", "desktop_launcher.py",
 )
 
 
@@ -20,6 +20,7 @@ def build(output):
     root = Path(__file__).resolve().parents[1] / "backend" / "inference_engine"
     output = Path(output)
     files = {f"inference_engine/{name}": (root / name).read_bytes() for name in MODULES}
+    files.update({f"inference_engine/gui/{name}": (root / "gui" / name).read_bytes() for name in ("index.html", "app.js", "style.css")})
     files["__main__.py"] = b"from inference_engine.standalone import main\nraise SystemExit(main())\n"
     with output.open("xb") as raw:
         with ZipFile(raw, "w", compression=ZIP_DEFLATED, compresslevel=9) as archive:
