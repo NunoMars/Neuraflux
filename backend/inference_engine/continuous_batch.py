@@ -50,15 +50,15 @@ class ContinuousQuantEngine(IndependentQuantEngine):
         # Python per-token/reference allowance, fixed metadata and four emitted
         # float32 logit copies. Returned events retained by callers are excluded.
         self.scheduler_extra_bytes = (1024**2 + self.pending_limit * self.cfg.context * 64
-                                      + MAX_ROWS * self.cfg.vocab * 4)
+                                      + self.prefill_rows * self.cfg.vocab * 4)
         return super()._plan(ram_budget, gpu_budget, extra_work + self.scheduler_extra_bytes)
 
 
-def scheduler_reservation(context,vocab,pending_limit):
+def scheduler_reservation(context,vocab,pending_limit,rows=MAX_ROWS):
     # Include bounded broker input, host-side token output/digests, temporary
     # HTTP request bodies and up to four copied logit rows.
     return (1024**2 + pending_limit*context*128
-            + (pending_limit+4)*(24*1024*32+128*64+8192) + MAX_ROWS*vocab*4)
+            + (pending_limit+4)*(24*1024*32+128*64+8192) + rows*vocab*4)
 
 
 class ContinuousGGUF(IndependentGGUF):
@@ -73,7 +73,7 @@ class ContinuousGGUF(IndependentGGUF):
         super().__init__(*args,**kwargs)
 
     def _plan(self,ram_budget,gpu_budget,extra_work):
-        self.scheduler_extra_bytes=scheduler_reservation(self.cfg.context,self.cfg.vocab,self.pending_limit)
+        self.scheduler_extra_bytes=scheduler_reservation(self.cfg.context,self.cfg.vocab,self.pending_limit,self.prefill_rows)
         return super()._plan(ram_budget,gpu_budget,extra_work+self.scheduler_extra_bytes)
 
 
@@ -94,7 +94,7 @@ class ContinuousQ8GGUF(IndependentQ8GGUF):
         return cfg,manifest
 
     def _plan(self,ram_budget,gpu_budget,extra_work):
-        self.scheduler_extra_bytes=scheduler_reservation(self.cfg.context,self.cfg.vocab,self.pending_limit)
+        self.scheduler_extra_bytes=scheduler_reservation(self.cfg.context,self.cfg.vocab,self.pending_limit,self.prefill_rows)
         return super()._plan(ram_budget,gpu_budget,extra_work+self.scheduler_extra_bytes)
 
 
@@ -110,7 +110,7 @@ class ContinuousPinnedGGUF(IndependentBatchMixin,GeneralPinnedBorrowedGGUF):
 
     def _plan(self,ram_budget,gpu_budget,extra_work):
         largest=max(r["bytes"] for r in self.manifest["tensors"].values())
-        self.scheduler_extra_bytes=scheduler_reservation(self.cfg.context,self.cfg.vocab,self.pending_limit)
+        self.scheduler_extra_bytes=scheduler_reservation(self.cfg.context,self.cfg.vocab,self.pending_limit,self.prefill_rows)
         return super()._plan(ram_budget,gpu_budget,max(extra_work,2*align(largest+ALIGN))+self.scheduler_extra_bytes)
 
 
@@ -222,7 +222,7 @@ class ContinuousScheduler:
                 self.active[slot] = request
 
     def tick(self):
-        """Run at most four causal rows; decode per slot plus fair prefill chunks."""
+        """Run admitted causal rows; decode per slot plus fair prefill chunks."""
         if self.closed or self.failed:
             raise RuntimeError("scheduler unavailable")
         events = self._expire()
@@ -240,7 +240,7 @@ class ContinuousScheduler:
             token = r.prompt[index] if index < len(r.prompt) else r.last
             rows.append((slot, token, index < len(r.prompt)))
             allocated[slot] += 1
-        while len(rows) < MAX_ROWS:
+        while len(rows) < self.engine.prefill_rows:
             progressed = False
             for slot in ordered:
                 r = self.active[slot]
@@ -249,7 +249,7 @@ class ContinuousScheduler:
                     rows.append((slot, r.prompt[index], True))
                     allocated[slot] += 1
                     progressed = True
-                    if len(rows) == MAX_ROWS:
+                    if len(rows) == self.engine.prefill_rows:
                         break
             if not progressed:
                 break

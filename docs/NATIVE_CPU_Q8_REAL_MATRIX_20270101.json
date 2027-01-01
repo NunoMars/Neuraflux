@@ -1,0 +1,45 @@
+{
+  "model_sha256": "f326f5f4f137f3ad30f8c9cc21d4d39e54476583e8306ee2931d5a022cb85b06",
+  "records": [
+    {
+      "key": "b1.q",
+      "rows": 1,
+      "bytes": 17825792,
+      "work_bytes": 4736,
+      "context_bytes": 116112,
+      "context_stable": true,
+      "exact": true,
+      "mean_ms": 0.6092899999202928
+    },
+    {
+      "key": "b1.q",
+      "rows": 8,
+      "bytes": 17825792,
+      "work_bytes": 35200,
+      "context_bytes": 345488,
+      "context_stable": true,
+      "exact": true,
+      "mean_ms": 1.4073099999222904
+    },
+    {
+      "key": "b1.up",
+      "rows": 1,
+      "bytes": 62390272,
+      "work_bytes": 4736,
+      "context_bytes": 157072,
+      "context_stable": true,
+      "exact": true,
+      "mean_ms": 2.1943100000498816
+    },
+    {
+      "key": "b1.up",
+      "rows": 8,
+      "bytes": 62390272,
+      "work_bytes": 35200,
+      "context_bytes": 673168,
+      "context_stable": true,
+      "exact": true,
+      "mean_ms": 4.847499999959837
+    }
+  ]
+}

@@ -1,6 +1,11 @@
 name: Build desktop installers
 on:
   workflow_dispatch:
+    inputs:
+      include_verified_ggml_cpu:
+        description: "Qualified Windows CPU acceleration payload (after actual hardware gate)"
+        type: boolean
+        default: false
   pull_request:
     paths:
       - "scripts/packaging/**"
@@ -35,15 +40,33 @@ jobs:
         if: runner.os == 'Linux'
         run: python -m pip install --require-hashes --no-deps -r scripts/packaging/linux-requirements.txt
       - name: Verify source hashes
-        run: python -c "import json, hashlib, pathlib; m=json.loads(pathlib.Path('SOURCE_MANIFEST.json').read_bytes()); assert all(hashlib.sha256(pathlib.Path(p).read_bytes()).hexdigest()==h for p,h in m.items())"
+        run: python scripts/source_manifest.py
       - name: Test installation transactions and retry
         run: python -B scripts/packaging/test_desktop_install.py -v
+      - name: Test GGML installer payload integrity
+        if: runner.os == 'Windows'
+        run: python -m unittest discover -s scripts/packaging -p test_ggml_payload.py -v
       - name: Build Windows online desktop setup
         if: runner.os == 'Windows'
-        run: python scripts/packaging/build_desktop_packages.py --output dist/desktop
+        shell: pwsh
+        env:
+          INCLUDE_CPU: ${{ github.event_name == 'workflow_dispatch' && inputs.include_verified_ggml_cpu }}
+        run: |
+          if($env:INCLUDE_CPU -eq 'true') {
+            $archive=Join-Path $env:RUNNER_TEMP 'llama-b13368-cpu-source.zip'
+            $url='https://github.com/ggml-org/llama.cpp/releases/download/b13368/llama-b13368-bin-win-cuda-13.5-x64.zip'
+            Invoke-WebRequest -Uri $url -OutFile $archive -TimeoutSec 300
+            if((Get-Item -LiteralPath $archive).Length -ne 229711961 -or (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne '587ec596e095bfdfa796197e47a8cd7116e580bf654d853f46fa5dd6e4efe70e'){throw 'Unverified upstream GGML archive'}
+            python scripts/packaging/build_desktop_packages.py --output dist/desktop --ggml-cpu-archive $archive
+          } else {
+            python scripts/packaging/build_desktop_packages.py --output dist/desktop
+          }
+          if($LASTEXITCODE -ne 0){throw 'Windows package build failed'}
       - name: Test Windows setup, verified upstream downloads and uninstaller
         if: runner.os == 'Windows'
         shell: pwsh
+        env:
+          INCLUDE_CPU: ${{ github.event_name == 'workflow_dispatch' && inputs.include_verified_ggml_cpu }}
         run: |
           $setup=(Get-ChildItem 'dist/desktop/*Setup.exe').FullName
           $dest=Join-Path $env:RUNNER_TEMP 'Neuraflux setup smoke'
@@ -54,6 +77,11 @@ jobs:
           if($p.ExitCode -ne 0){throw 'Private native app failed'}
           & (Join-Path $dest 'runtime/python.exe') -I -B -c "import sys, numpy, tkinter; assert sys.version_info[:3]==(3,15,3) and numpy.__version__=='2.6.0'; print(sys.base_prefix,tkinter.TkVersion)"
           if($LASTEXITCODE -ne 0){throw 'Private interpreter failed'}
+          if(($env:INCLUDE_CPU -eq 'true') -ne (Test-Path -LiteralPath (Join-Path $dest 'ggml-cpu'))){throw 'Unexpected native CPU payload presence'}
+          if(Test-Path -LiteralPath (Join-Path $dest 'ggml-cpu')) {
+            & (Join-Path $dest 'runtime/python.exe') -I -B scripts/packaging/check_installed_ggml_cpu.py $dest
+            if($LASTEXITCODE -ne 0){throw 'Installed native CPU test failed'}
+          }
           $locked=[IO.File]::Open((Join-Path $dest 'runtime/python315.dll'),[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::None)
           try {
             $p=Start-Process -FilePath $setup -ArgumentList @('--uninstall-directory', ('"'+$dest+'"'),'--quiet') -WindowStyle Hidden -Wait -PassThru
@@ -65,6 +93,7 @@ jobs:
           if(Test-Path -LiteralPath (Join-Path $dest '.neuraflux-install-v1')){throw 'Uninstall did not finish'}
           if(!(Test-Path -LiteralPath (Join-Path $dest 'preserve.txt'))){throw 'User file removed'}
           if(Test-Path -LiteralPath (Join-Path $dest 'Neuraflux.exe')){throw 'App not uninstalled'}
+          if(Test-Path -LiteralPath (Join-Path $dest 'ggml-cpu')){throw 'Native CPU payload not uninstalled'}
       - name: Install Linux GUI test dependencies
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y xvfb xauth tk

@@ -123,6 +123,11 @@ def open_quant(root):
     return cfg,m
 
 
+def single_prefill_reservation(cfg,rows):
+    if type(rows) is not int or rows not in (4,8):raise ValueError("single prefill block must be 4 or 8")
+    return (rows-4)*4*(32*max(cfg.ffn,cfg.width,cfg.vocab)+4*cfg.heads*cfg.context)
+
+
 def quant_plan(cfg,m,ram_budget,gpu_budget,*,staging=0,extra_work=0):
     if any(type(x) is not int or x<0 for x in (ram_budget,gpu_budget,staging,extra_work)):
         raise ValueError("invalid budget")
@@ -160,13 +165,13 @@ class _Embedding:
 
 class QuantEngine(Engine):
     """Reuses proven transformer math, separate encoded storage and kernels."""
-    def __init__(self,root,*,ram_budget,gpu_budget=0,gpu=None,stream_gpu=False,extra_work=0):
-        self.root=Path(root);self.cfg,self.manifest=self._open(root)
+    def __init__(self,root,*,ram_budget,gpu_budget=0,gpu=None,stream_gpu=False,extra_work=0,single_prefill_rows=4):
+        self.root=Path(root);self.cfg,self.manifest=self._open(root);self.single_prefill_rows=single_prefill_rows;self.single_prefill_extra=single_prefill_reservation(self.cfg,single_prefill_rows)
         self.staging_bytes=max(r["bytes"] for k,r in self.manifest["tensors"].items() if len(r["shape"])==2 and k!="embed") if stream_gpu else 0
         self.stream_ptr=None;self.stream_ops=0;self.stream_bytes=0
         self.plan=self._plan(ram_budget,gpu_budget,extra_work)
         if (self.plan.gpu_weights or self.staging_bytes) and gpu is None:raise ValueError("GPU plan missing backend")
-        self.gpu=gpu;self.packed_tier=None;self.selective_embed=False;self.reuse_cuda_scratch=True
+        self.gpu=gpu;self.packed_tier=None;self.selective_embed=False;self.reuse_cuda_scratch=True;self.cpu_q4_block=False;self.cpu_q4_ops=0
         self.ram={};self.device={};self.closed=False;self.read_bytes=self.disk_reads=self.cpu_ops=self.gpu_ops=0
         c=self.cfg
         try:
@@ -181,7 +186,7 @@ class QuantEngine(Engine):
         except BaseException:self.close();raise
 
     def _plan(self,ram_budget,gpu_budget,extra_work):
-        return quant_plan(self.cfg,self.manifest,ram_budget,gpu_budget,staging=self.staging_bytes,extra_work=extra_work)
+        return quant_plan(self.cfg,self.manifest,ram_budget,gpu_budget,staging=self.staging_bytes,extra_work=extra_work+self.single_prefill_extra)
 
     def _open(self,root):return open_quant(root)
 
@@ -204,6 +209,13 @@ class QuantEngine(Engine):
         if self.manifest["tensors"][key]["kind"]!="f32":raise ValueError("matrix must use matvec")
         return self.ram[key] if key in self.ram else self._read(key)
 
+    def _cpu_matvec(self,a,typ,shape,v):
+        if self.cpu_q4_block and typ=="q4_0":
+            from .q4_block_cpu import q4_matvec_block
+            self.cpu_q4_ops+=1
+            return q4_matvec_block(a,shape,v)
+        return matvec(a,typ,shape,v)
+
     def mv(self,key,v):
         typ=self.manifest["tensors"][key]["kind"];shape=self.cfg.shapes()[key]
         if key in self.device:
@@ -223,7 +235,7 @@ class QuantEngine(Engine):
             # File-backed encoded matrices; decode only one row tile. OS cache may serve pages.
             a=self._load_encoded(key,mapped=True)
             self.read_bytes+=a.nbytes;self.disk_reads+=1
-        return matvec(a,typ,shape,v)
+        return self._cpu_matvec(a,typ,shape,v)
 
 
 
@@ -251,14 +263,14 @@ class QuantEngine(Engine):
         if key in self.ram:a=self.ram[key]
         else:
             a=self._load_encoded(key,mapped=True);self.read_bytes+=a.nbytes;self.disk_reads+=1
-        return np.array([matvec(a,typ,shape,v) for v in rows])
+        return np.array([self._cpu_matvec(a,typ,shape,v) for v in rows])
 
     def batch_step(self,tokens):
         """Causal block of at most 4 token positions; exact per-row arithmetic.
         KV slots past self.pos cannot be observed. File/PCIe weight transfer
         amortized over the block, not over output count. No speculative guesses.
         """
-        if self.closed or not 1<=len(tokens)<=4 or self.pos+len(tokens)>self.cfg.context:
+        if self.closed or not 1<=len(tokens)<=self.single_prefill_rows or self.pos+len(tokens)>self.cfg.context:
             raise ValueError("invalid bounded batch")
         if any(type(t) is not int or not 0<=t<self.cfg.vocab for t in tokens):
             raise ValueError("invalid batch token")
@@ -267,7 +279,18 @@ class QuantEngine(Engine):
         self.pos+=n
         return logits
 
-    def _batch_logits(self,tokens,positions,caches,*,observe_hidden=None):
+    def prefill_step(self,tokens,*,last):
+        """Commit causal KV, producing only the final prompt logit when needed."""
+        if type(last) is not bool or self.closed or not 1<=len(tokens)<=self.single_prefill_rows or self.pos+len(tokens)>self.cfg.context:
+            raise ValueError("invalid bounded prefill")
+        if any(type(t) is not int or not 0<=t<self.cfg.vocab for t in tokens):
+            raise ValueError("invalid prefill token")
+        n=len(tokens);start=self.pos
+        logits=self._batch_logits(tokens,range(start,start+n),[self.kv]*n,prefill_head="last" if last else "skip")
+        self.pos+=n
+        return logits[0] if last else None
+
+    def _batch_logits(self,tokens,positions,caches,*,observe_hidden=None,prefill_head="all"):
         """Shared calculation; each row reads exclusively its assigned causal KV."""
         c=self.cfg;n=len(tokens)
         v=np.array([self.weight("embed")[t].copy() for t in tokens],dtype=np.float32)
@@ -296,6 +319,13 @@ class QuantEngine(Engine):
             gate=gate/(1+np.exp(-np.clip(gate,-80,80)))
             v+=self.batch_mv(b+"down",gate*self.batch_mv(b+"up",x))
             if observe_hidden is not None:observe_hidden(i+1,v)
+        if prefill_head=="skip":
+            if not np.all(np.isfinite(v)):raise FloatingPointError("invalid prefill hidden state")
+            return None
+        if prefill_head=="last":
+            if not np.all(np.isfinite(v)):raise FloatingPointError("invalid prefill hidden state")
+            v=v[-1:]
+        elif prefill_head!="all":raise ValueError("invalid prefill head")
         w=self.weight("norm")
         logits=self.batch_mv("head",np.array([self.rms(z,w) for z in v]))
         if not np.all(np.isfinite(logits)):raise FloatingPointError("invalid batch logits")

@@ -9,6 +9,11 @@ class TokenizerContract(unittest.TestCase):
         t=SpmTokenizer(self.make())
         ids=t.encode("hello",add_eos=True)
         self.assertEqual(ids[-1],2);self.assertEqual(t.decode(ids,strip_prefix=True),"hello")
+    def test_missing_unknown_only_in_unambiguous_legacy_vocab(self):
+        m=self.make();m.pop("tokenizer.ggml.unknown_token_id")
+        self.assertEqual(SpmTokenizer(m).unknown,0)
+        m["tokenizer.ggml.token_type"]["values"][3]=2
+        with self.assertRaises(ValueError):SpmTokenizer(m)
     def test_bad_eos_contract(self):
         for m in (self.make(6),self.make(eos_id=0),self.make(eos_id=1)):
             with self.assertRaises(ValueError):SpmTokenizer(m)

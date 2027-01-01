@@ -33,6 +33,8 @@ class SpmTokenizer:
         if set(self.byte)!=set(range(256)):raise ValueError("incomplete byte fallback")
         self.bytedecode={v:k for k,v in self.byte.items()}
         self.bos=get("bos_token_id");self.eos=get("eos_token_id");self.unknown=get("unknown_token_id")
+        # Legacy OpenLLaMA GGUF omits unknown_token_id but declares a unique, canonical unknown piece.
+        if self.unknown is None and self.pieces[0]=="<unk>" and self.types[0]==2 and self.types.count(2)==1:self.unknown=0
         if any(type(x) is not int or not 0<=x<n for x in (self.bos,self.eos,self.unknown)) or len({self.bos,self.eos,self.unknown})!=3 or self.types[self.bos]!=3 or self.types[self.eos] not in (1,3) or self.types[self.unknown]!=2:
             raise ValueError("special-token contract")
         self.add_bos=self._flag(get("add_bos_token"),True)

@@ -2,7 +2,7 @@
 import json,re
 from .spm_tokenizer import MAX_INPUT_BYTES
 from .standalone import MAX_BODY,MAX_OUTPUT
-from .chat_contract import contains_control_marker,neutralize_generated_markers,render_yi
+from .chat_contract import contains_template_marker,neutralize_for_template,render_chat,SUPPORTED_CHAT_TEMPLATES
 
 MODES=("Conversation · auto template","Plain text continuation","Token IDs (JSON)")
 HISTORY_LIMIT=200
@@ -15,7 +15,7 @@ def format_metric(value):
     return f"{value:,.2f}".rstrip("0").rstrip(".") if isinstance(value,float) else str(value)
 
 
-def make_payload(prompt,mode,turns,model_sha,max_tokens,context,vocab,chat_template=None,notices=None):
+def make_payload(prompt,mode,turns,model_sha,max_tokens,context,vocab,chat_template=None,notices=None,history_model_sha=None):
     if not isinstance(prompt,str) or not prompt.strip():raise ValueError("Enter a prompt first.")
     if type(max_tokens) is not int or not 1<=max_tokens<=min(MAX_OUTPUT,context):raise ValueError("Output limit must fit the loaded context (1–128 tokens).")
     if mode==MODES[2]:
@@ -28,21 +28,21 @@ def make_payload(prompt,mode,turns,model_sha,max_tokens,context,vocab,chat_templ
             paired=[]
             for i in range(len(turns)-1):
                 user,answer=turns[i],turns[i+1]
-                if user["role"]=="user" and answer["role"]=="assistant" and user["mode"]!=MODES[2] and answer["mode"]!=MODES[2] and user["model_sha256"]==answer["model_sha256"]==model_sha:
+                if user["role"]=="user" and answer["role"]=="assistant" and user["mode"]!=MODES[2] and answer["mode"]!=MODES[2] and user["model_sha256"]==answer["model_sha256"]==(history_model_sha or model_sha):
                     paired.extend(({"role":"user","content":user["text"]},{"role":"assistant","content":answer["text"]}))
-            if chat_template=="yi-chatml-v1":
-                if contains_control_marker(prompt):raise ValueError("Template control delimiters are not allowed in user messages; use plain text mode for literal examples.")
+            if chat_template in SUPPORTED_CHAT_TEMPLATES.values():
+                if contains_template_marker(prompt,chat_template):raise ValueError("Template control delimiters are not allowed in user messages; use plain text mode for literal examples.")
                 original_pairs=len(paired)//2;safe=[];neutralized=0
                 for i in range(0,len(paired),2):
                     user,answer=paired[i:i+2]
-                    if contains_control_marker(user["content"]):continue
-                    clean,n=neutralize_generated_markers(answer["content"]);neutralized+=n
+                    if contains_template_marker(user["content"],chat_template):continue
+                    clean,n=neutralize_for_template(answer["content"],chat_template);neutralized+=n
                     safe.extend((user,{"role":"assistant","content":clean}))
                 # 31 complete pairs plus the current user fit the 64-message API.
                 safe=safe[-62:]
                 while True:
                     messages=[*safe,{"role":"user","content":prompt}]
-                    try:render_yi(messages)
+                    try:render_chat(messages,chat_template)
                     except ValueError:
                         if not safe:raise
                         safe=safe[2:];continue
@@ -56,8 +56,14 @@ def make_payload(prompt,mode,turns,model_sha,max_tokens,context,vocab,chat_templ
                     if neutralized:notices.append("Generated control delimiters were neutralized in history.")
                 route="/v1/chat/completions"
             else:
-                text="\n".join([*(m["role"].title()+": "+m["content"] for m in paired),"User: "+prompt,"Assistant:"])
-        if mode!=MODES[0] or chat_template!="yi-chatml-v1":
+                # Preserve the assistant's emitted leading whitespace. The prior
+                # prompt ended with "Assistant:"; adding another space before
+                # an already space-prefixed answer changes its token boundary.
+                def line(m):
+                    body=m['content'];separator='' if m['role']=='assistant' and body and body[0].isspace() else ' '
+                    return m['role'].title()+':'+separator+body
+                text="\n".join([*(line(m) for m in paired),"User: "+prompt,"Assistant:"])
+        if mode!=MODES[0] or chat_template not in SUPPORTED_CHAT_TEMPLATES.values():
             if len(text.encode("utf-8"))>MAX_INPUT_BYTES:raise ValueError("Text history exceeds input limit. Start a new conversation or use plain text mode.")
             payload={"text":text,"max_new_tokens":max_tokens};route="/v1/generate-text"
     if len(json.dumps(payload,ensure_ascii=False).encode("utf-8"))>MAX_BODY:raise ValueError("Request exceeds the local API body limit.")

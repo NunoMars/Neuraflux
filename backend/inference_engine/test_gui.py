@@ -97,7 +97,7 @@ class GuiTest(unittest.TestCase):
         out=subprocess.run([sys.executable,str(ROOT/"scripts/build_neuraflux_standalone.py"),str(artifact)],capture_output=True,text=True,timeout=20)
         self.assertEqual(out.returncode,0,out.stderr)
         with ZipFile(artifact) as zip:
-            for name in ("gui/index.html","gui/app.js","gui/style.css","gui/neuraflux-logo.png","gui/neuraflux-logo.svg","gui/neuraflux-logo.ico","gui/neuraflux-wordmark.svg","desktop_launcher.py","native_studio.py","auto_profile.py","conversation.py"):
+            for name in ("gui/index.html","gui/app.js","gui/style.css","gui/neuraflux-logo.png","gui/neuraflux-logo.svg","gui/neuraflux-logo.ico","gui/neuraflux-wordmark.svg","desktop_launcher.py","native_studio.py","auto_profile.py","conversation.py","model_catalog.py","model_catalog_dialog.py","instruction_templates.py","draft_vocab.py","q4_block_cpu.py"):
                 self.assertIn("inference_engine/"+name,zip.namelist())
         self.start(entry=[sys.executable,str(artifact)])
         self.assertEqual(self.request("/gui/",token=None)[0],200)
@@ -148,6 +148,7 @@ class GuiTest(unittest.TestCase):
             window.after(100,choose)
             return ui
         def fail(exc):
+            window.after_cancel(timeout_id)
             errors.append(exc)
             if instances:instances[0].stop();instances[0].dispose()
             else:window.destroy()
@@ -182,19 +183,19 @@ class GuiTest(unittest.TestCase):
                 ui=instances[0]
                 if ui.busy:window.after(100,wait_tokens);return
                 self.assertEqual(ui.turns[-1]["role"],"assistant",ui.notice.get());response=local_api(ui.port,ui.token,"/v1/generate",{"tokens":[1,2],"max_new_tokens":2});self.assertEqual(json.loads(ui.turns[-1]["text"]),response["tokens"])
-                ui.save_button.invoke();raw=history_path.read_bytes();self.assertNotIn(ui.token.encode(),raw);self.assertEqual(len(validate_history(json.loads(raw))),4)
+                ui.chat_menu.invoke("Save transcript");raw=history_path.read_bytes();self.assertNotIn(ui.token.encode(),raw);self.assertEqual(len(validate_history(json.loads(raw))),4)
                 from .exchange_journal import Journal
                 self.assertEqual(Journal(Path(self.tmp.name)/"desktop.sqlite3").turns(ui.history_id),ui.turns)
                 old_id=ui.history_id;old_turns=list(ui.turns)
                 project=ui.journal.create_project("Fixture Project")
                 ui.refresh_sidebar();ui.project_filter.set("Fixture Project");ui.refresh_sidebar()
                 ui.move_current();self.assertEqual(ui.journal.list_chats(project,all_chats=False)[0][0],old_id)
-                ui.new_button.invoke();self.assertEqual(ui.turns,[])
+                ui.sidebar_new.invoke();self.assertEqual(ui.turns,[])
                 self.assertEqual(len(ui.chat_rows),1)
                 ui.chat_list.selection_clear(0,"end");ui.chat_list.selection_set(0);ui.select_sidebar_chat()
                 self.assertEqual(ui.history_id,old_id);self.assertEqual(ui.turns,old_turns)
-                ui.new_button.invoke();self.assertEqual(ui.turns,[])
-                ui.open_button.invoke();self.assertEqual(len(ui.turns),4)
+                ui.sidebar_new.invoke();self.assertEqual(ui.turns,[])
+                ui.chat_menu.invoke("Open transcript");self.assertEqual(len(ui.turns),4)
                 port,token=ui.port,ui.token;old_session,old_info=ui.session,ui.info
                 # Corrupt only synthetic fixture after admission: real guard failure must
                 # invalidate native readiness, stop engine and clear stale metrics.
@@ -209,13 +210,13 @@ class GuiTest(unittest.TestCase):
                 def check_idle():
                     try:
                         self.assertIsNone(ui.info);self.assertIsNone(ui.token);self.assertIsNone(ui.port);self.assertTrue(all(v.get()=="—" for v in ui.metrics.values()))
-                        completed.append(True);ui.dispose()
+                        window.after_cancel(timeout_id);completed.append(True);ui.dispose()
                     except BaseException as exc:fail(exc)
                 window.after(100,wait_fault)
             except BaseException as exc:fail(exc)
         def timeout():
             if not completed:fail(RuntimeError("native GUI acceptance timed out"))
-        window.after(20000,timeout)
+        timeout_id=window.after(20000,timeout)
         with patch.dict(os.environ,{"NEURAFLUX_NO_HISTORY":"0","NEURAFLUX_DESKTOP_HISTORY_DB":str(Path(self.tmp.name)/"desktop.sqlite3"),"NEURAFLUX_REDIS_URL":""}),patch("tkinter.Tk",return_value=window),patch("inference_engine.native_studio.NativeStudio",side_effect=construct),patch("inference_engine.auto_profile.probe_gpu",return_value=(0,"CPU acceptance")),patch("tkinter.filedialog.askopenfilename",side_effect=[str(self.model),str(history_path)]),patch("tkinter.filedialog.asksaveasfilename",return_value=str(history_path)),patch("tkinter.messagebox.askyesno",return_value=True),patch("webbrowser.open_new_tab",side_effect=lambda url:browser.append(url) or True):
             from .desktop_launcher import main
             self.assertEqual(main(),0)

@@ -3,7 +3,7 @@
 Every selection still passes the engine's hash, architecture, placement and
 live memory guards. CUDA is optional and only admitted with an existing SDK.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass,replace
 import hashlib,re
 import os
 from pathlib import Path
@@ -24,6 +24,11 @@ class AutoProfile:
     deadline_s: int
     note: str
     nvrtc_pins: tuple|None=None
+    adapter: tuple|None=None
+    prefill_block: int=4
+    adaptive_stream_lookup: bool=False
+    fused_q8: bool=False
+    native_cpu_runtime: str|None=None
 
 
 def installed_nvrtc():
@@ -119,4 +124,160 @@ def auto_profile(path, *, available_bytes=None, gpu_info=None, nvrtc_path=None):
         note=f"Detected {name}, but no installed compatible NVRTC SDK found. Automatic CPU/RAM/file-backed mode selected; advanced CUDA setup optional."
     else:
         note=f"Automatic CPU/RAM/file-backed mode. {name}"
-    return AutoProfile(context,ram,gpu,nvrtc if gpu else "","hybrid",600 if model.stat().st_size>(ram+gpu)*MIB else 120,note,pins if gpu else None)
+    block=automatic_prefill_block(header,context,ram,gpu,model.stat().st_size,bool(pins))
+    if block==8:note+=" Eight-position prefill selected; static placement remains within both budgets."
+    # Candidate-only experiment: streaming weights, admitted eight-row path, no new allocation.
+    adaptive=(block==8 and gpu>0 and model.stat().st_size>gpu*MIB)
+    if adaptive:note+=" Experimental verified history drafting; disables on first complete miss."
+    return AutoProfile(context,ram,gpu,nvrtc if gpu else "","hybrid",600 if model.stat().st_size>(ram+gpu)*MIB else 120,note,pins if gpu else None,prefill_block=block,adaptive_stream_lookup=adaptive)
+
+
+def automatic_prefill_block(header,context,ram_mib,gpu_mib,model_bytes,pinned):
+    """Only widen prefill for admitted GPU Q4/Q8 models without displacing weights.
+
+    This is planning from unverified metadata, not permission to load the file.
+    The engine still independently verifies SHA, placement and live reserves.
+    """
+    if gpu_mib<1792 or ram_mib<3072 or context<8:return 4
+    from types import SimpleNamespace
+    from .gguf_direct import describe_header
+    from .standalone import placement_for
+    try:
+        cfg,manifest=describe_header(header,context)
+        matrix_kinds={t["kind"] for t in manifest["tensors"].values() if len(t["shape"])==2}
+        if not matrix_kinds or not matrix_kinds<={"q4_0","q8_0"}:return 4
+        stream=model_bytes>gpu_mib*MIB
+        direct=stream and sys.platform=="win32" and model_bytes>(ram_mib+gpu_mib)*MIB
+        prefer=direct and pinned and model_bytes>=16*1024**3
+        options=dict(backend="hybrid",ram_mib=ram_mib,gpu_mib=gpu_mib,stream_gpu=stream,direct=direct,prefetch=direct,prefer_pinned_io=prefer)
+        a=placement_for(SimpleNamespace(**options,prefill_block=4),cfg,manifest)
+        b=placement_for(SimpleNamespace(**options,prefill_block=8),cfg,manifest)
+        if b["disk_weights"]>a["disk_weights"] or b["gpu_weights"]<a["gpu_weights"]:return 4
+        return 8
+    except (MemoryError,ValueError,KeyError,OverflowError):
+        return 4
+
+# Exact 4-row continuation receipts for these two immutable local artifacts.
+_RETAIN_FOUR = {
+    "da3087fb14aede55fde6eb81a0e55e886810e43509ec82ecdc7aa5d62a03b556": 2048,
+    "604ed72026eb835e2c7d5ceb22fb5c0c7a2f14b33a5e3235717507847265a4dd": 3072,
+}
+
+def automatic_retained_prefix(profile, digest, *, manual=False):
+    """Retain verified generated blocks without increasing the KV allocation."""
+    if profile.adapter is not None:return False
+    if profile.backend=="bundle-graph":return bool(not manual and digest.lower() in _RESIDENT_SHA and profile.nvrtc_pins)
+    if profile.backend!="hybrid":return False
+    if profile.prefill_block == 8:return True
+    if manual or profile.prefill_block != 4 or sys.platform != "win32":return False
+    minimum = _RETAIN_FOUR.get(digest.lower())
+    return bool(minimum is not None and profile.ram_mib >= minimum and
+                profile.gpu_mib >= 1792 and profile.nvrtc_pins)
+
+# Prospective speed and exact warm-cache receipts on RTX 2050, immutable weights.
+_RESIDENT_SHA = frozenset((
+    "da3087fb14aede55fde6eb81a0e55e886810e43509ec82ecdc7aa5d62a03b556",
+    "9a496b3352a7153be348279eb9205901524b71659e1b8700217d61b24af16b68",
+))
+
+def select_verified_resident(profile, path, digest):
+    """Called only after hashing, for automatic non-adapter Studio selections."""
+    if (sys.platform!="win32" or digest.lower() not in _RESIDENT_SHA or
+        profile.backend!="hybrid" or profile.adapter is not None or
+        profile.context!=512 or profile.ram_mib<3072 or profile.gpu_mib!=2560 or not profile.nvrtc_pins):return profile
+    free,name=probe_gpu()
+    if free<3960 or name!="NVIDIA GeForce RTX 2050" or available_ram()<8192*MIB:return profile
+    from types import SimpleNamespace
+    from .gguf_direct import describe_header
+    from .standalone import placement_for
+    try:
+        cfg,manifest=describe_header(parse(path),profile.context)
+        placement_for(SimpleNamespace(backend="bundle-graph",ram_mib=profile.ram_mib,gpu_mib=profile.gpu_mib),cfg,manifest)
+    except (MemoryError,ValueError,KeyError,OverflowError,OSError):return profile
+    return replace(profile,backend="bundle-graph",prefill_block=4,adaptive_stream_lookup=False,
+                   note="Verified resident GPU route: full-logit native graph with same-session position cache; live memory guards still apply.")
+
+def retry_auto_profile(profile, error, attempts, *, manual=False):
+    """Bounded automatic recovery: lower admitted GPU payload before CPU fallback.
+    No reduction of reserves, no retries after readiness, no manual override."""
+    if manual or profile is None or profile.gpu_mib<=0 or type(attempts) is not int or not 0<=attempts<2:
+        return None
+    if profile.native_cpu_runtime is not None and attempts==0:
+        from .native_cpu_low_memory import WEIGHT_MIB
+        return replace(profile,ram_mib=WEIGHT_MIB,native_cpu_runtime=None,adaptive_stream_lookup=False,
+                       note="Native CPU startup refused; retrying the original GPU hybrid with unchanged reserves.")
+    detail=str(error).lower()
+    if not any(word in detail for word in ("cuda","nvrtc","gpu","resident full payload")):
+        return None
+    memory=any(word in detail for word in ("cuda budget plus physical reserve","cuda physical reserve","cuda payload cap","resident full payload exceeds admission"))
+    # One lower GPU retry for an explicit admission refusal. GPU memory budgets
+    # are only maxima; the new child independently rechecks real physical limits.
+    lower=max(0,((profile.gpu_mib*9//10)//256)*256)
+    if attempts==0 and memory and lower>=1024 and profile.nvrtc_pins and profile.adapter is None:
+        return replace(profile,backend="hybrid",gpu_mib=lower,prefill_block=4,adaptive_stream_lookup=False,fused_q8=False,
+                       note=f"GPU admission refused the previous budget; retrying with {lower} MiB on the GPU. Physical reserves are unchanged.")
+    # Invalid SDK, adapter-specific setup failure or unsuccessful lower GPU retry.
+    return replace(profile,backend="hybrid",gpu_mib=0,nvrtc="",nvrtc_pins=None,prefill_block=4,adaptive_stream_lookup=False,fused_q8=False,
+                   note="Automatic CUDA startup failed; retrying with CPU/RAM/file-backed mode.")
+
+_FUSED_Q8_SHA="f326f5f4f137f3ad30f8c9cc21d4d39e54476583e8306ee2931d5a022cb85b06"
+
+def select_verified_fused_q8(profile,path,digest):
+    """Candidate: exact wide Q8 prefill on one verified Mistral artifact.
+    All other hardware, models and manual/adapter paths remain unchanged."""
+    if (sys.platform!="win32" or digest.lower()!=_FUSED_Q8_SHA or profile.backend!="hybrid"
+        or profile.adapter is not None or profile.context!=512 or profile.ram_mib<7168
+        or profile.gpu_mib!=2560 or profile.prefill_block!=8 or not profile.nvrtc_pins):return profile
+    free,name=probe_gpu()
+    if free<3960 or name!="NVIDIA GeForce RTX 2050" or available_ram()<11776*MIB:return profile
+    from types import SimpleNamespace
+    from .gguf_direct import describe_header
+    from .standalone import placement_for
+    try:
+        if Path(path).stat().st_size>(profile.ram_mib+profile.gpu_mib)*MIB:return profile
+        cfg,manifest=describe_header(parse(path),profile.context)
+        options=dict(backend="hybrid",ram_mib=profile.ram_mib,gpu_mib=profile.gpu_mib,stream_gpu=True,direct=False,prefetch=False,prefill_block=8)
+        plain=placement_for(SimpleNamespace(**options,q8_batch=False),cfg,manifest)
+        fused=placement_for(SimpleNamespace(**options,q8_batch=True),cfg,manifest)
+        if fused["disk_weights"] or fused["gpu_weights"]!=plain["gpu_weights"]:return profile
+    except (MemoryError,ValueError,KeyError,OverflowError,OSError):return profile
+    return replace(profile,fused_q8=True,note=profile.note+" Verified eight-position Q8 fused prefill; unchanged physical reserves.")
+
+
+def installed_native_cpu_runtime():
+    """Only the engine's private adjacent directory, never PATH or arbitrary search."""
+    if sys.platform!="win32":return None
+    prefix=Path(sys.prefix)
+    if prefix.name.lower()!="runtime" or Path(sys.executable).parent!=prefix:return None
+    folder=prefix.parent/"ggml-cpu"
+    return str(folder) if folder.is_dir() and not folder.is_symlink() else None
+
+
+def select_candidate_native_cpu_q8(profile,path,digest):
+    """Select the narrowly qualified corrected route, never the raw Q8 path.
+
+    Installed CPU libraries must be pinned; no network downloads or global
+    library searches. Admission remains fail-closed and independent of the GUI.
+    """
+    from .native_cpu_low_memory import TOTAL_MIB,HOST_PHYSICAL_MIN_MIB,CONTEXT,verify_layout
+    folder=os.environ.get("NEURAFLUX_NATIVE_CPU_Q8_RUNTIME") or installed_native_cpu_runtime()
+    if (sys.platform!="win32" or not folder or digest.lower()!=_FUSED_Q8_SHA or
+        profile.backend!="hybrid" or profile.adapter is not None or profile.context!=CONTEXT or
+        profile.ram_mib<TOTAL_MIB or profile.gpu_mib!=2560 or profile.prefill_block!=8 or
+        not profile.nvrtc_pins):
+        return profile
+    free,name=probe_gpu()
+    if free<3960 or name!="NVIDIA GeForce RTX 2050" or available_ram()<HOST_PHYSICAL_MIN_MIB*MIB:
+        return profile
+    try:
+        from .native_cpu_q8 import PINS
+        candidate=Path(folder).resolve(strict=True)
+        for name,expected in PINS.items():
+            f=candidate/name
+            if f.is_symlink() or not f.is_file():return profile
+            with f.open("rb") as stream:
+                if hashlib.file_digest(stream,"sha256").hexdigest()!=expected:return profile
+        verify_layout(path,profile.context)
+    except (MemoryError,OSError,ValueError,KeyError,OverflowError):return profile
+    return replace(profile,ram_mib=TOTAL_MIB,fused_q8=True,adaptive_stream_lookup=False,native_cpu_runtime=str(candidate),
+                   note="Qualified residual-corrected CPU/GPU Q8 route on this exact model and GPU; no cache or draft, unchanged reserves. Floating-point results may differ.")

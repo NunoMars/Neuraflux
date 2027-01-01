@@ -23,6 +23,32 @@ def history_draft(history,limit,max_suffix=8,min_suffix=2):
     return [],0
 
 
+class HistoryFirstDraft:
+    """Request-local sources: prefer cheap history; never silence one because
+    the other missed. A failed verification disables only that source.
+    No speculative prediction is trusted without target verification.
+    """
+    def __init__(self,native,history=history_draft):
+        self.sources={"history":history,"native":native}
+        self.disabled=set();self.active=None
+        self.stats={name:{"attempts":0,"accepted":0,"misses":0} for name in self.sources}
+    def __call__(self,history,limit):
+        self.active=None
+        for name,source in self.sources.items():
+            if name in self.disabled:continue
+            draft,witness=source(history,limit)
+            if draft and witness>=2:
+                self.active=name;self.stats[name]["attempts"]+=1
+                return draft,witness
+        return [],0
+    def feedback(self,matched):
+        if self.active is None:raise RuntimeError("no active draft source")
+        stats=self.stats[self.active];stats["accepted"]+=matched
+        if not matched:
+            stats["misses"]+=1;self.disabled.add(self.active)
+        self.active=None
+
+
 @dataclass
 class DecisionMemory:
     """Context-specific timings; no cross-artifact or cross-hardware transfer."""
@@ -103,3 +129,53 @@ def generate_greedy(engine,prompt,count,*,memory,proposer=history_draft,force_wi
     return dict(tokens=ids,logits=np.array(logits) if trace_logits else None,logits_sha256=digest.hexdigest(),target_calls=calls,decisions=decisions,
         prefill_s=prefill,total_s=time.perf_counter()-begin)
 
+
+def decode_verified_stream(engine,current,prompt,count,*,stop_token=None,on_token=None,check=None,proposer=history_draft,adaptive_width=False,max_consecutive_misses=1):
+    """Greedy verification after prefill: expose the known anchor immediately.
+    Never emit an unverified draft or retain KV beyond the accepted prefix.
+    By default, one completely missed verification disables drafting. A bounded
+    private experiment may give an independent drafter up to three misses.
+    """
+    if check is None:check=lambda:None
+    ids=[];history=list(prompt);trace=hashlib.sha256()
+    if type(max_consecutive_misses) is not int or not 1<=max_consecutive_misses<=3:raise ValueError("draft miss budget")
+    calls=verifications=extra=misses=0;allow_draft=True
+    # Independent bounded ladder: only grow after a fully accepted round.
+    maximum=8 if adaptive_width and getattr(engine,"single_prefill_rows",4)>=8 else 4
+    width=4;proposed_total=0;largest_width=1
+    def emit(token,logits):
+        trace.update(logits.tobytes());ids.append(token);history.append(token)
+        if on_token is not None:on_token(tuple(ids))
+    while len(ids)<count:
+        check();anchor=int(current.argmax());emit(anchor,current)
+        if anchor==stop_token or len(ids)==count:break
+        cap=min(width-1,count-len(ids)-1)
+        proposal,witness=proposer(history,cap) if allow_draft and cap else ([],0)
+        if len(proposal)>cap or any(type(t) is not int or not 0<=t<engine.cfg.vocab for t in proposal):
+            raise ValueError("invalid stream lookup proposal")
+        if not proposal or witness<2:
+            current=engine.step(anchor);calls+=1;check();continue
+        pos=engine.pos
+        proposed_total+=len(proposal);largest_width=max(largest_width,1+len(proposal))
+        verified=engine.batch_step([anchor]+proposal);calls+=1;verifications+=1;check()
+        matched=0
+        for j,t in enumerate(proposal):
+            if int(verified[j].argmax())!=t:break
+            emit(t,verified[j]);matched+=1;extra+=1
+            if t==stop_token:
+                engine.rewind(pos+matched)
+                if isinstance(proposer,HistoryFirstDraft):proposer.feedback(matched)
+                return dict(tokens=ids,logits_sha256=trace.hexdigest(),target_calls=calls,verification_calls=verifications,extra_accepted=extra,proposed_total=proposed_total,largest_width=largest_width)
+        engine.rewind(pos+1+matched)
+        current=verified[matched].copy()
+        if isinstance(proposer,HistoryFirstDraft):
+            proposer.feedback(matched)
+            # Keep the other source available, but reduce the width after a miss.
+            if not matched:width=4
+        elif matched==0:
+            misses+=1;allow_draft=misses<max_consecutive_misses
+        else:misses=0
+        if matched and adaptive_width:
+            if matched==len(proposal) and 1+len(proposal)==width:width=min(maximum,2*width)
+            elif matched<len(proposal):width=max(2,min(4,matched+1))
+    return dict(tokens=ids,logits_sha256=trace.hexdigest(),target_calls=calls,verification_calls=verifications,extra_accepted=extra,proposed_total=proposed_total,largest_width=largest_width)

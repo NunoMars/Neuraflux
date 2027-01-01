@@ -22,8 +22,8 @@ from types import SimpleNamespace
 from .continuous_batch import ContinuousGGUF,ContinuousQ8GGUF,ContinuousPinnedGGUF,ContinuousScheduler,batch_fault_code
 from .gguf import parse
 from .spm_tokenizer import SpmTokenizer
-from .chat_contract import (YI_TEMPLATE_ID,detect_template,encode_yi,
-                            validate_chat_request,neutralize_generated_markers)
+from .chat_contract import (SUPPORTED_CHAT_TEMPLATES,detect_template,encode_chat,
+                            validate_chat_request,neutralize_for_template)
 from .standalone import (MIB,MAX_BODY,HOST_MARGIN,available_ram,bound_header,
                          bounded_int,model_identity,parse_json,validate_tokens)
 
@@ -36,6 +36,9 @@ GENERATION_ROUTES=(TOKEN_PATH,TEXT_PATH,CHAT_PATH)
 
 def validate_batch_options(args):
     bounded_int(args.parallel_slots,"parallel slots",2,4)
+    if getattr(args,"prefill_rows",4) not in (4,8):raise ValueError("prefill rows must be 4 or 8")
+    if getattr(args,"prefill_rows",4)==8 and args.gpu_mib and not getattr(args,"pinned_io",False):
+        raise ValueError("8-row GPU prefill requires the general pinned matvec path")
     bounded_int(args.pending_limit,"total outstanding requests",args.parallel_slots,32)
     bounded_int(args.batch_window_ms,"idle admission window",0,50)
     bounded_int(args.port,"port",1024,65535)
@@ -63,7 +66,7 @@ class BatchRuntime:
             self._prepare_tokenizer()
             opts=dict(expected_sha=args.sha256,context=args.context,
                       ram_budget=args.ram_mib*MIB-self.tokenizer_reserved_bytes,
-                      streams=args.parallel_slots,pending_limit=args.pending_limit)
+                      streams=args.parallel_slots,pending_limit=args.pending_limit,prefill_rows=getattr(args,"prefill_rows",4))
             cls=ContinuousGGUF
             if args.gpu_mib:
                 from .nvrtc_pins import pinned_nvrtc
@@ -114,8 +117,8 @@ class BatchRuntime:
         self.tokenizer=tokenizer
         self.tokenizer_reserved_bytes=reserved
         template=detect_template(self.args.model)
-        if template==YI_TEMPLATE_ID:
-            try:encode_yi(tokenizer,[{"role":"user","content":"test"}])
+        if template in SUPPORTED_CHAT_TEMPLATES.values():
+            try:encode_chat(tokenizer,[{"role":"user","content":"test"}],template)
             except ValueError:pass
             else:self.chat_template=template
         self.text_reason=None
@@ -134,11 +137,11 @@ class BatchRuntime:
             ids=t.encode(payload["text"])
             ids,count=validate_tokens({"tokens":ids,"max_new_tokens":payload["max_new_tokens"]},self.engine.cfg)
         elif job.route==CHAT_PATH:
-            if self.chat_template!=YI_TEMPLATE_ID:
+            if self.chat_template not in SUPPORTED_CHAT_TEMPLATES.values():
                 raise ValueError("model-specific chat template is not supported; use token IDs or plain text")
             if not isinstance(payload,dict) or "cache_session" in payload:
                 raise ValueError("continuous chat does not support cache_session")
-            ids,count=validate_chat_request(payload,self.args.sha256,self.engine.cfg.context,t)
+            ids,count=validate_chat_request(payload,self.args.sha256,self.engine.cfg.context,t,self.chat_template)
             ids,count=validate_tokens({"tokens":ids,"max_new_tokens":count},self.engine.cfg)
         else:raise ValueError("unsupported route")
         job.prompt=tuple(ids);job.count=count;job.stop_token=t.eos;job.payload=None
@@ -159,7 +162,7 @@ class BatchRuntime:
             result.update(mode="greedy_plain_text",text=output,prompt_token_count=len(job.prompt),
                           stop_reason="eos" if finish=="stop" else "length")
             return result
-        output,neutralized=neutralize_generated_markers(output)
+        output,neutralized=neutralize_for_template(output,self.chat_template)
         result["neutralized_control_delimiters"]=neutralized
         return {"id":"chatcmpl-"+secrets.token_hex(12),"object":"chat.completion",
                 "created":int(time.time()),"model":self.args.sha256,
@@ -267,7 +270,7 @@ class Broker:
     def health(self):
         with self.cv:
             return dict(status="faulted" if self.faulted or self.stopped else "ready",
-                        mode="continuous_token_ids",slots=self.slots,fault_code=self.fault_code,
+                        mode="continuous_token_ids",slots=self.slots,fault_code=self.fault_code,prefill_rows=getattr(self.runtime.args,"prefill_rows",4),
                         outstanding_requests=len(self.jobs),capacity=self.limit,
                         model_sha256=self.sha,pinned_host_bytes=self.pinned_host_bytes,text_enabled=self.text_enabled,
                         text_reason=self.text_reason,chat_template=self.chat_template,
