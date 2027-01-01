@@ -1,4 +1,4 @@
-import http.client,json,os,subprocess,tempfile,threading,unittest
+import http.client,json,os,secrets,subprocess,tempfile,threading,unittest
 from http.server import BaseHTTPRequestHandler,HTTPServer
 from pathlib import Path
 from .desktop_launcher import launch_command,parse_ready,local_api,local_stream
@@ -6,7 +6,7 @@ from .local_auth import stream_frame_proof
 from .test_standalone import BACKEND,make_gguf
 from .standalone import MIB,available_ram
 
-TOKEN="stream-token-123456789012345678901234"
+TOKEN = secrets.token_urlsafe(32)  # ephemeral loopback test fixture
 class DesktopStreaming(unittest.TestCase):
     def test_private_verified_lookup(self):
         self._private_stream_parity(True)

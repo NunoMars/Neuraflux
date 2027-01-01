@@ -63,7 +63,7 @@
   "backend/inference_engine/test_compact_layout.py": "aaf42f23bf723f0e0ed5d9f583aabf9481d5cfabcf6680295dc201862f32213f",
   "backend/inference_engine/test_continuous_api.py": "e47c80a3c75a75b76dedb5e61c445f38facf8c63a5652b9f2d5214dde21913d0",
   "backend/inference_engine/test_desktop_hardening.py": "4b149b045b6169269985d254aab13a29718121121311567133daebc64abc48a5",
-  "backend/inference_engine/test_desktop_stream.py": "dbea612aebde8ca087f985457561de8052f5ab28510e34d3d6937156ddc3fa6a",
+  "backend/inference_engine/test_desktop_stream.py": "bd144940c725af3442e5bd4a9295dcf503339d473b08f82085471cdc6fd7dd64",
   "backend/inference_engine/test_draft_vocab.py": "57dde9672958174c47b81871cad66d59b2fb82988c403ec3f6fd5af69389eb31",
   "backend/inference_engine/test_exchange_journal.py": "621316f10683493c712cd411fcf1602d280682f913618ed5180652fb980eec08",
   "backend/inference_engine/test_finetuned_studio.py": "832b767489fdc0f44e5dca08c896454a5fb6a77c10c88cfb0dfb9625fa372a90",
