@@ -1,6 +1,14 @@
 name: Build desktop installers
 on:
   workflow_dispatch:
+    inputs:
+      include_verified_ggml_cpu:
+        description: "Qualified Windows CPU acceleration payload (after actual hardware gate)"
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+    paths: [pyproject.toml]
   pull_request:
     paths:
       - "scripts/packaging/**"
@@ -35,15 +43,33 @@ jobs:
         if: runner.os == 'Linux'
         run: python -m pip install --require-hashes --no-deps -r scripts/packaging/linux-requirements.txt
       - name: Verify source hashes
-        run: python -c "import json, hashlib, pathlib; m=json.loads(pathlib.Path('SOURCE_MANIFEST.json').read_bytes()); assert all(hashlib.sha256(pathlib.Path(p).read_bytes()).hexdigest()==h for p,h in m.items())"
+        run: python scripts/source_manifest.py
       - name: Test installation transactions and retry
         run: python -B scripts/packaging/test_desktop_install.py -v
+      - name: Test GGML installer payload integrity
+        if: runner.os == 'Windows'
+        run: python -m unittest discover -s scripts/packaging -p test_ggml_payload.py -v
       - name: Build Windows online desktop setup
         if: runner.os == 'Windows'
-        run: python scripts/packaging/build_desktop_packages.py --output dist/desktop
+        shell: pwsh
+        env:
+          INCLUDE_CPU: ${{ (github.event_name == 'push' && github.repository == 'NunoMars/Neuraflux') || (github.event_name == 'workflow_dispatch' && inputs.include_verified_ggml_cpu) }}
+        run: |
+          if($env:INCLUDE_CPU -eq 'true') {
+            $archive=Join-Path $env:RUNNER_TEMP 'llama-b13368-cpu-source.zip'
+            $url='https://github.com/ggml-org/llama.cpp/releases/download/b13368/llama-b13368-bin-win-cuda-13.5-x64.zip'
+            Invoke-WebRequest -Uri $url -OutFile $archive -TimeoutSec 300
+            if((Get-Item -LiteralPath $archive).Length -ne 229711961 -or (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne '587ec596e095bfdfa796197e47a8cd7116e580bf654d853f46fa5dd6e4efe70e'){throw 'Unverified upstream GGML archive'}
+            python scripts/packaging/build_desktop_packages.py --output dist/desktop --ggml-cpu-archive $archive
+          } else {
+            python scripts/packaging/build_desktop_packages.py --output dist/desktop
+          }
+          if($LASTEXITCODE -ne 0){throw 'Windows package build failed'}
       - name: Test Windows setup, verified upstream downloads and uninstaller
         if: runner.os == 'Windows'
         shell: pwsh
+        env:
+          INCLUDE_CPU: ${{ (github.event_name == 'push' && github.repository == 'NunoMars/Neuraflux') || (github.event_name == 'workflow_dispatch' && inputs.include_verified_ggml_cpu) }}
         run: |
           $setup=(Get-ChildItem 'dist/desktop/*Setup.exe').FullName
           $dest=Join-Path $env:RUNNER_TEMP 'Neuraflux setup smoke'
@@ -54,6 +80,11 @@ jobs:
           if($p.ExitCode -ne 0){throw 'Private native app failed'}
           & (Join-Path $dest 'runtime/python.exe') -I -B -c "import sys, numpy, tkinter; assert sys.version_info[:3]==(3,15,3) and numpy.__version__=='2.6.0'; print(sys.base_prefix,tkinter.TkVersion)"
           if($LASTEXITCODE -ne 0){throw 'Private interpreter failed'}
+          if(($env:INCLUDE_CPU -eq 'true') -ne (Test-Path -LiteralPath (Join-Path $dest 'ggml-cpu'))){throw 'Unexpected native CPU payload presence'}
+          if(Test-Path -LiteralPath (Join-Path $dest 'ggml-cpu')) {
+            & (Join-Path $dest 'runtime/python.exe') -I -B scripts/packaging/check_installed_ggml_cpu.py $dest
+            if($LASTEXITCODE -ne 0){throw 'Installed native CPU test failed'}
+          }
           $locked=[IO.File]::Open((Join-Path $dest 'runtime/python315.dll'),[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::None)
           try {
             $p=Start-Process -FilePath $setup -ArgumentList @('--uninstall-directory', ('"'+$dest+'"'),'--quiet') -WindowStyle Hidden -Wait -PassThru
@@ -65,6 +96,7 @@ jobs:
           if(Test-Path -LiteralPath (Join-Path $dest '.neuraflux-install-v1')){throw 'Uninstall did not finish'}
           if(!(Test-Path -LiteralPath (Join-Path $dest 'preserve.txt'))){throw 'User file removed'}
           if(Test-Path -LiteralPath (Join-Path $dest 'Neuraflux.exe')){throw 'App not uninstalled'}
+          if(Test-Path -LiteralPath (Join-Path $dest 'ggml-cpu')){throw 'Native CPU payload not uninstalled'}
       - name: Install Linux GUI test dependencies
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y xvfb xauth tk
@@ -97,3 +129,103 @@ jobs:
           path: dist/desktop/*
           if-no-files-found: error
           retention-days: 7
+
+  verify-release-assets:
+    needs: packages
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: neuraflux-desktop-*
+          merge-multiple: true
+          path: release-assets
+      - name: Validate release asset set and integrity
+        shell: bash
+        run: |
+          set -eu
+          python3 -m unittest discover -s scripts/packaging -p test_verify_release_assets.py
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+          python3 scripts/packaging/verify_release_assets.py release-assets "$version"
+
+  release-tests:
+    if: github.event_name == 'push' && github.repository == 'NunoMars/Neuraflux'
+    uses: ./.github/workflows/standalone-ci.yml
+    permissions:
+      contents: read
+
+  publish-098:
+    # Explicit, one-version release authorization. No automatic release on PRs,
+    # other repositories, workflow dispatch, or non-main branches.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'NunoMars/Neuraflux'
+    needs: [packages, verify-release-assets, release-tests]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Confirm authorized release version
+        id: version
+        shell: bash
+        run: |
+          set -eu
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+          if [ "$version" = "0.9.8" ]; then echo "publish=true" >> "$GITHUB_OUTPUT"; else echo "publish=false" >> "$GITHUB_OUTPUT"; fi
+      - uses: actions/download-artifact@v4
+        if: steps.version.outputs.publish == 'true'
+        with:
+          pattern: neuraflux-desktop-*
+          merge-multiple: true
+          path: release-assets
+      - name: Verify and publish exactly the qualified package set
+        if: steps.version.outputs.publish == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag=v0.9.8
+          python3 scripts/packaging/verify_release_assets.py release-assets "0.9.8"
+          cd release-assets
+          files=(Neuraflux-0.9.8-windows-x64-Setup.exe Neuraflux-0.9.8-linux-x64.tar.gz Neuraflux-0.9.8-ubuntu24.04-amd64.deb)
+          # Never overwrite an existing published or draft release.
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release already exists; refusing to overwrite it."
+            exit 1
+          fi
+          assets=()
+          for file in "${files[@]}"; do assets+=("$file" "$file.sha256"); done
+          cat > "$RUNNER_TEMP/notes.md" <<'NOTES'
+          Neuraflux 0.9.8 improves local model selection, streaming and memory placement, with a qualified native residual-corrected CPU/GPU route for a pinned Mistral 7B Q8 model on RTX 2050.
+
+          On the tested machine, 48/48 generated token IDs matched in paired Studio chats, with 1.85x decode throughput and 1.62x complete-generation throughput. The separately tested installed automatic route matched 24/24 IDs and achieved 1.69x decode and 1.44x complete-generation throughput. Logits are not bitwise identical. These bounded measurements are not a claim of superiority on every model, prompt or device.
+
+          Windows setup contains the verified optional GGML MIT/LLVM OpenMP CPU libraries and uses pinned Python 3.15.3, NumPy 2.6.0 and Redis. Ubuntu 24.04 x64 portable and Debian packages are also included. No model weights or personal credentials are bundled. Verify the SHA-256 files before installation.
+
+          See the README for support and experimental limitations.
+          NOTES
+          gh release create "$tag" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft --title "Neuraflux 0.9.8" --notes-file "$RUNNER_TEMP/notes.md"
+          gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft,tagName,targetCommitish,assets > "$RUNNER_TEMP/draft.json"
+          python3 - "$RUNNER_TEMP/draft.json" "${assets[@]}" <<'PY'
+          import json, pathlib, sys
+          data = json.loads(pathlib.Path(sys.argv[1]).read_text())
+          assert data["isDraft"] and data["tagName"] == "v0.9.8"
+          assert data["targetCommitish"] == __import__("os").environ["GITHUB_SHA"]
+          actual = {a["name"]: a["size"] for a in data["assets"]}
+          expected = {p: pathlib.Path(p).stat().st_size for p in sys.argv[2:]}
+          assert actual == expected
+          PY
+          # Validate uploaded bytes before making the release public.
+          mkdir "$RUNNER_TEMP/release-verified"
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --dir "$RUNNER_TEMP/release-verified"
+          for file in "${assets[@]}"; do cmp -- "$file" "$RUNNER_TEMP/release-verified/$file"; done
+          gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+          gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft,tagName,url --jq 'select(.isDraft == false and .tagName == "v0.9.8") | .url'

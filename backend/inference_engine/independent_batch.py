@@ -8,9 +8,11 @@ from .alternating_disk_gguf import AlternatingQ8GGUF
 
 
 class IndependentBatchMixin:
-    def __init__(self,*args,streams=2,**kwargs):
+    def __init__(self,*args,streams=2,prefill_rows=4,**kwargs):
         if type(streams) is not int or not 2<=streams<=4:
             raise ValueError('independent streams must be 2..4')
+        if type(prefill_rows) is not int or prefill_rows not in (4,8):raise ValueError("prefill rows must be 4 or 8")
+        self.prefill_rows=prefill_rows
         self.stream_count=streams
         self.stream_caches=[];self.stream_positions=None;self.stream_poisoned=False
         super().__init__(*args,**kwargs)
@@ -21,7 +23,13 @@ class IndependentBatchMixin:
 
     def _plan(self,ram_budget,gpu_budget,extra_work):
         # Reserve extra complete KV arrays plus conservative per-row activation scratch.
-        self.independent_extra_bytes=(self.stream_count-1)*self.cfg.kv_bytes+4*1024**2
+        c=self.cfg
+        # The 8-row experimental path reserves extra host intermediates and
+        # float32 output copies before model placement; GPU per-row scratch
+        # remains governed by the unchanged GPU budget and serial matvec.
+        extra_rows=self.prefill_rows-4
+        activation_upper=extra_rows*4*(32*max(c.ffn,c.width,c.vocab)+4*c.heads*c.context)
+        self.independent_extra_bytes=(self.stream_count-1)*c.kv_bytes+4*1024**2+activation_upper
         return super()._plan(ram_budget,gpu_budget,extra_work+self.independent_extra_bytes)
 
     def close(self):
@@ -59,7 +67,7 @@ class IndependentBatchMixin:
         return self._independent_rows(slots,tokens,allow_repeat=False)
 
     def independent_prefill(self,slots,tokens):
-        """Up to four causal prompt positions across one or more requests.
+        """Up to the admitted prefill row limit across one or more requests.
         Within each slot, input order is chronological. All KV remain isolated.
         """
         return self._independent_rows(slots,tokens,allow_repeat=True)
@@ -67,7 +75,7 @@ class IndependentBatchMixin:
     def _independent_rows(self,slots,tokens,*,allow_repeat):
         if self.closed or self.stream_poisoned or self.stream_positions is None:
             raise RuntimeError('independent session not available')
-        max_rows=4 if allow_repeat else self.stream_count
+        max_rows=self.prefill_rows if allow_repeat else self.stream_count
         if not 1<=len(slots)==len(tokens)<=max_rows:
             raise ValueError('invalid rows')
         if any(type(s) is not int or not 0<=s<self.stream_count for s in slots):raise ValueError('invalid slot')
@@ -97,7 +105,9 @@ class IndependentQuantEngine(IndependentBatchMixin,QuantEngine):
 
 
 class IndependentQ8GGUF(IndependentBatchMixin,AlternatingQ8GGUF):
-    pass
+    def __init__(self,*args,prefill_rows=4,**kwargs):
+        if prefill_rows!=4:raise ValueError('fused Q8 prefill is qualified for four rows only')
+        super().__init__(*args,prefill_rows=prefill_rows,**kwargs)
 
 
 class IndependentGGUF(IndependentBatchMixin,GGUFEngine):

@@ -167,3 +167,29 @@ def download_update(update,directory,*,opener=_open):
 def update_directory():
     root=Path(os.environ.get('LOCALAPPDATA',Path.home())) if os.name=='nt' else Path.home()/'.local'/'share'
     return root/'Neuraflux'/'updates'
+
+
+def update_preference_path():
+    return update_directory().parent / "startup-update-check.json"
+
+
+def startup_updates_enabled(path=None):
+    """Only an explicit, local opt-in enables the metadata request."""
+    target=Path(path) if path is not None else update_preference_path()
+    try:
+        target=local_path(target)
+        if not target.is_file() or target.stat().st_size>64:return False
+        with target.open("rb") as stream: raw=stream.read(65)
+        return raw==b'{"check_at_startup":true}\n'
+    except (OSError,ValueError):return False
+
+
+def set_startup_updates(enabled,path=None):
+    from .private_history import save_private_atomic
+    if type(enabled) is not bool:raise ValueError("invalid update preference")
+    target=Path(path) if path is not None else update_preference_path()
+    target.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
+    parent=local_path(target.parent)
+    target=parent/target.name
+    if target.exists() or target.is_symlink():local_path(target)
+    save_private_atomic(target,b'{"check_at_startup":true}\n' if enabled else b'{"check_at_startup":false}\n')

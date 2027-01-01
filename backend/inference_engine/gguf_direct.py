@@ -15,7 +15,12 @@ from .packed import DirectFile,ALIGN
 def describe(path,expected_sha,context):
     path=Path(path)
     if sha256(path)!=expected_sha:raise ValueError("GGUF artifact SHA")
-    h=parse(path);cfg=config_from_header(h,context)
+    return describe_header(parse(path),context,expected_sha)
+
+
+def describe_header(h,context,expected_sha=None):
+    """Plan from parsed tensor metadata only; does not attest file identity."""
+    cfg=config_from_header(h,context)
     names=mapping(cfg)
     if names["head"] not in h["tensors"]:names["head"]=names["embed"]
     if set(names.values())!=set(h["tensors"]):raise ValueError("unexpected GGUF tensor set")
@@ -37,7 +42,7 @@ def describe(path,expected_sha,context):
 
 
 class GGUFEngine(QuantEngine):
-    def __init__(self,path,*,expected_sha,context,ram_budget,gpu_budget=0,gpu=None,stream_gpu=False,direct=False,prefetch=False,reserve_prefetch=False):
+    def __init__(self,path,*,expected_sha,context,ram_budget,gpu_budget=0,gpu=None,stream_gpu=False,direct=False,prefetch=False,reserve_prefetch=False,single_prefill_rows=4):
         self._preopened=self._describe(path,expected_sha,context)
         self.direct_reader=None
         self.executor=None;self.future=None;self.queue=[];self.prefetch_wait_s=0.0
@@ -49,7 +54,7 @@ class GGUFEngine(QuantEngine):
                 extra=max_encoded+2*ALIGN
                 if reserve_prefetch or prefetch:extra+=max_encoded
                 self.direct_reader=DirectFile(path,max_encoded+ALIGN,allow_tail=True)
-            super().__init__(path,ram_budget=ram_budget,gpu_budget=gpu_budget,gpu=gpu,stream_gpu=stream_gpu,extra_work=extra)
+            super().__init__(path,ram_budget=ram_budget,gpu_budget=gpu_budget,gpu=gpu,stream_gpu=stream_gpu,extra_work=extra,single_prefill_rows=single_prefill_rows)
             self.disk_sequence=[k for k in self.cfg.shapes() if self.plan.tiers[k]=="disk"]
             if prefetch:self.executor=ThreadPoolExecutor(max_workers=1,thread_name_prefix="neuraflux-nvme")
         except BaseException:
@@ -74,16 +79,28 @@ class GGUFEngine(QuantEngine):
         return out
 
 
-    def batch_step(self,tokens):
+    def _batch_queue(self,tokens,*,skip_head=False):
         if self.executor:
             if self.queue or self.future is not None:raise RuntimeError("previous prefetch incomplete")
             self.queue=[]
             for key in self.disk_sequence:
+                if skip_head and key in ("norm","head"):continue
                 if key=="embed":self.queue.extend((key,t) for t in tokens)
                 else:self.queue.append((key,None))
             self._schedule()
-        out=super().batch_step(tokens)
+    def _check_batch_queue(self):
         if self.executor and (self.queue or self.future is not None):raise RuntimeError("batch prefetch incomplete")
+
+    def batch_step(self,tokens):
+        self._batch_queue(tokens)
+        out=super().batch_step(tokens)
+        self._check_batch_queue()
+        return out
+
+    def prefill_step(self,tokens,*,last):
+        self._batch_queue(tokens,skip_head=not last)
+        out=super().prefill_step(tokens,last=last)
+        self._check_batch_queue()
         return out
 
 

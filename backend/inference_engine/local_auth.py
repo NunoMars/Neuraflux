@@ -2,7 +2,7 @@
 A port replacement never receives the long-lived bearer or an unsigned trusted
 response. Per-request nonce replay cache is bounded and fails closed.
 """
-import hashlib,hmac,re,secrets,time
+import hashlib,hmac,json,re,secrets,time
 
 WINDOW=90
 MAX_NONCES=4096
@@ -36,3 +36,8 @@ def verify_request(secret,method,path,value,seen):
 
 
 def response_proof(secret,nonce,status,raw):return _sign(secret,"response-v1",nonce,str(status),digest(raw))
+
+
+def stream_frame_proof(secret,nonce,seq,frame):
+    raw=json.dumps(frame,sort_keys=True,separators=(",",":"),ensure_ascii=True,allow_nan=False).encode("ascii")
+    return _sign(secret,"desktop-stream-v1",nonce,str(seq),digest(raw))

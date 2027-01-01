@@ -120,7 +120,67 @@ def zip_payload(stage,dest):
             if path.is_file():z.write(path,path.relative_to(stage).as_posix())
 
 
-def build_windows(stage,output,temp):
+# Official b13368 Windows CUDA archive, already verified in the performance lab.
+# Only these independently pinned open-source CPU files may enter a candidate installer.
+GGML_ARCHIVE_SHA="587ec596e095bfdfa796197e47a8cd7116e580bf654d853f46fa5dd6e4efe70e"
+GGML_ARCHIVE_BYTES=229711961
+GGML_FILES={
+    "ggml-base.dll":("71ece3f497486a5cd3c08893039b0ae44a8eae3833c157b7ef55e475ba3892c1",889344),
+    "ggml-cpu-haswell.dll":("f172cffa8600ade4d46d8c0ea403c5f3159b48d589202cfb058a6befd2355c77",1551872),
+    "libomp.dll":("1e4222f195d84e7355109d778e751dfe3c085e42c947f7fe3d7853181329dd40",856064),
+    "LICENSE-LLVM-OpenMP":("fdad1758a9e1f9d5a81e18879b3406772115edc92c24bfa36b70c654f325e8e4",19741),
+}
+GGML_MIT_SHA="94f29bbed6a22c35b992c5c6ebf0e7c92f13b836b90f36f461c9cf2f0f1d010d"
+
+
+def stage_ggml_cpu(stage,archive):
+    """Candidate-only, no downloads; exact signed-off artifact and selected entries."""
+    archive=Path(archive)
+    if archive.is_symlink() or not archive.is_file() or archive.stat().st_size!=GGML_ARCHIVE_BYTES:
+        raise ValueError("unapproved GGML archive size")
+    # Read only one authenticated file handle; do not extract arbitrary archive paths.
+    with archive.open("rb") as f:
+        if hashlib.file_digest(f,"sha256").hexdigest()!=GGML_ARCHIVE_SHA:
+            raise ValueError("unapproved GGML archive digest")
+        f.seek(0)
+        with zipfile.ZipFile(f) as z:
+            contents={}
+            for name,(digest,size) in GGML_FILES.items():
+                listed=[v for v in z.infolist() if v.filename==name]
+                if len(listed)!=1 or listed[0].file_size!=size:
+                    raise ValueError("unexpected GGML archive entry")
+                data=z.read(listed[0])
+                if len(data)!=size or hashlib.sha256(data).hexdigest()!=digest:
+                    raise ValueError("unverified GGML archive entry")
+                contents[name]=data
+    license_data=(ROOT/"docs/GGML_MIT_LICENSE.txt").read_bytes()
+    if hashlib.sha256(license_data).hexdigest()!=GGML_MIT_SHA:raise ValueError("unverified GGML MIT notice")
+    folder=stage/"ggml-cpu";folder.mkdir()
+    contents["LICENSE-GGML-MIT"]=license_data
+    contents["PROVENANCE.json"]=(json.dumps({
+        "upstream":"https://github.com/ggml-org/llama.cpp/releases/tag/b13368",
+        "source_commit":"7b923e60af99239b876f33c192b736623ab573cf",
+        "archive":"llama-b13368-bin-win-cuda-13.5-x64.zip",
+        "archive_size":GGML_ARCHIVE_BYTES,"archive_sha256":GGML_ARCHIVE_SHA,
+        "files":{name:{"sha256":hashlib.sha256(data).hexdigest(),"size":len(data)}
+                 for name,data in sorted(contents.items())},
+        "licenses":{"GGML":"LICENSE-GGML-MIT","LLVM OpenMP":"LICENSE-LLVM-OpenMP"}
+    },indent=2,sort_keys=True)+"\n").encode("utf-8")
+    for name,data in contents.items():(folder/name).write_bytes(data)
+    return folder
+
+
+def verify_windows_binaries(stage,approved_cpu=False):
+    for p in stage.rglob("*"):
+        if not p.is_file():continue
+        rel=p.relative_to(stage)
+        if p.suffix.lower() not in (".dll",".pyd",".whl") and p.name.lower() not in ("python.exe","pythonw.exe"):continue
+        value=GGML_FILES.get(p.name) if approved_cpu and rel.parent==Path("ggml-cpu") and p.suffix.lower()==".dll" else None
+        if value is None or p.is_symlink() or p.stat().st_size!=value[1] or hashlib.sha256(p.read_bytes()).hexdigest()!=value[0]:
+            raise RuntimeError(f"Unexpected third-party binary in Windows payload: {rel}")
+
+
+def build_windows(stage,output,temp,ggml_cpu_archive=None):
     csc=Path(os.environ.get("WINDIR",r"C:\Windows"))/"Microsoft.NET/Framework64/v4.0.30319/csc.exe"
     if not csc.is_file():raise RuntimeError(".NET Framework C# compiler not available.")
     icon=stage/"neuraflux-logo.ico"
@@ -131,11 +191,12 @@ def build_windows(stage,output,temp):
     common=[csc,"/nologo","/optimize+","/target:winexe","/platform:x64",f"/win32icon:{icon}",*refs]
     run(*common,f"/out:{stage/'Neuraflux.exe'}",launcher)
     run(*common,f"/out:{stage/'Uninstall.exe'}",setup)
-    # Windows Setup embeds only our sources, icon, launcher and legal notices.
+    # Ordinary Windows Setup embeds only sources, icon, launcher and notices.
     # CPython and NumPy (including their Microsoft DLLs) are downloaded by each
     # recipient directly from upstream and are never included in our EXE.
-    forbidden=[p for p in stage.rglob("*") if p.is_file() and p.suffix.lower() in (".dll",".pyd",".whl") or p.is_file() and p.name.lower() in ("python.exe","pythonw.exe")]
-    if forbidden:raise RuntimeError(f"Unexpected third-party binary in Windows payload: {forbidden}")
+    # An explicit candidate build can stage the three verified CPU libraries only.
+    if ggml_cpu_archive is not None:stage_ggml_cpu(stage,ggml_cpu_archive)
+    verify_windows_binaries(stage,approved_cpu=ggml_cpu_archive is not None)
     payload=temp/"payload.zip";zip_payload(stage,payload)
     dest=output/f"Neuraflux-{version()}-windows-x64-Setup.exe"
     if dest.exists():raise FileExistsError(dest)
@@ -241,13 +302,15 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output",type=Path,required=True)
     parser.add_argument("--numpy-python",type=Path,default=Path(sys.executable),help="Existing interpreter with tested NumPy")
+    parser.add_argument("--ggml-cpu-archive",type=Path,help="Candidate only: exact verified local b13368 archive, no downloads")
     args=parser.parse_args()
+    if args.ggml_cpu_archive is not None and sys.platform!="win32":raise ValueError("GGML CPU archive candidate is Windows only")
     args.output.mkdir(parents=True,exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="neuraflux-desktop-build-") as work:
         temp=Path(work);stage=temp/"app";stage.mkdir()
         if sys.platform=="win32":
             app_payload(stage,stage/"runtime/Lib/site-packages")
-            result=build_windows(stage,args.output,temp)
+            result=build_windows(stage,args.output,temp,args.ggml_cpu_archive)
         else:
             runtime(stage,args.numpy_python.resolve())
             result=build_linux(stage,args.output,temp)

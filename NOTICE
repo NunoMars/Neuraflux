@@ -4,3 +4,5 @@ Copyright 2026 Nuno Marcelino
 The project uses NumPy and optionally the NVIDIA driver and NVRTC as external runtime dependencies. The repository does not bundle them or model weights. GGUF/llama.cpp and Magnitude are referenced for interoperability and comparison, not included as source dependencies in this standalone export.
 
 The optional redis-py 8.2.1 client is licensed under MIT; the desktop packages preserve its upstream license. No Redis server is distributed.
+
+Experimental Q8 host execution calls an external, explicitly supplied and pinned GGML CPU runtime from llama.cpp b13368 (MIT, upstream copyright holders). The ABI definitions are based on ggml-cpu.h from commit 7b923e60af99239b876f33c192b736623ab573cf. No GGML binaries or model weights are distributed in this candidate. See https://github.com/ggml-org/llama.cpp/blob/7b923e60af99239b876f33c192b736623ab573cf/LICENSE.

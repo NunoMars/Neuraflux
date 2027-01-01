@@ -1,5 +1,7 @@
 """Native desktop launcher entry point, plus loopback engine helpers."""
+import hashlib
 import http.client
+import math
 import hmac
 import json
 from pathlib import Path
@@ -17,7 +19,30 @@ def engine_entry():
     return [str(executable), "-m", "inference_engine.standalone"]
 
 
-def launch_command(model, sha, context, ram, gpu=0, nvrtc="", *, backend="hybrid", port=8765, deadline_s=120, desktop_private=False, pins=None):
+def adapter_selection(manifest, base_sha, ram_mib):
+    path=Path(manifest)
+    if path.name!="manifest.json" or path.is_symlink() or path.stat().st_size>1024*1024:
+        raise ValueError("Select an exported Neuraflux adapter manifest.json (max 1 MiB).")
+    raw=path.read_bytes()
+    if len(raw)>1024*1024:raise ValueError("Adapter manifest too large")
+    doc=json.loads(raw)
+    if doc.get("base_sha256")!=base_sha or doc.get("layout")!="direct_gguf_rows" or doc.get("schema") not in (1,2):
+        raise ValueError("Adapter does not match the selected GGUF.")
+    targets=doc.get("targets")
+    if not isinstance(targets,dict) or not targets:raise ValueError("Adapter targets missing")
+    size=0
+    for target in targets.values():
+        for key in ("A","B","G"):
+            if key not in target:continue
+            n=target[key].get("bytes")
+            if type(n) is not int or n<1:raise ValueError("Invalid adapter tensor size")
+            size+=n
+    cap=max(8,math.ceil(size/(1024**2))+4)
+    if cap>=ram_mib:raise MemoryError("Adapter does not fit the admitted RAM budget.")
+    return (str(path.parent.resolve()),hashlib.sha256(raw).hexdigest(),cap)
+
+
+def launch_command(model, sha, context, ram, gpu=0, nvrtc="", *, backend="hybrid", port=8765, deadline_s=120, desktop_private=False, pins=None, adapter=None, prefill_block=4, verified_stream_lookup=False, adaptive_stream_lookup=False, retain_generated_prefix=False, fused_q8=False, native_draft=None, native_cpu_runtime=None):
     path = Path(model).expanduser().resolve(strict=True)
     if not path.is_file() or path.suffix.lower() != ".gguf":
         raise ValueError("Please select a regular .gguf file.")
@@ -27,16 +52,36 @@ def launch_command(model, sha, context, ram, gpu=0, nvrtc="", *, backend="hybrid
     flags = ["serve", "--gui", "--model", str(path), "--sha256", sha.lower(),
              "--context", str(context), "--ram-mib", str(ram), "--port", str(port),
              "--backend", backend, "--gpu-mib", str(gpu), "--deadline-s", str(deadline_s)]
+    if adapter is not None:
+        if backend!="hybrid":raise ValueError("Studio adapter supports hybrid backend only")
+        directory,digest,cap=adapter
+        flags.extend(["--adapter-dir",directory,"--adapter-sha",digest,"--adapter-ram-mib",str(cap)])
+    if fused_q8 and (not desktop_private or backend!="hybrid" or not gpu or adapter is not None or prefill_block!=8 or path.stat().st_size>(gpu+ram)*1024**2):
+        raise ValueError("fused Q8 Studio requires admitted eight-row RAM/GPU hybrid without adapter")
     if desktop_private:
         if port!=0:raise ValueError("desktop engine must bind its own port")
         flags.append("--desktop-ready")
         if backend=="hybrid":
-            flags.extend(["--batch-prefill","--prefix-cache"])
+            flags.extend(["--batch-prefill","--prefill-block",str(prefill_block)])
+            if native_cpu_runtime is None:flags.append("--prefix-cache")
+            else:
+                if not fused_q8 or verified_stream_lookup or adaptive_stream_lookup or retain_generated_prefix or native_draft is not None:
+                    raise ValueError("native CPU route cannot use exact speculative or prefix reuse options")
+                flags.extend(["--native-cpu-q8",str(native_cpu_runtime)])
+            if fused_q8:flags.append("--q8-batch")
+            if retain_generated_prefix:flags.append("--retain-generated-prefix")
+            if verified_stream_lookup:flags.append("--verified-stream-lookup")
+            if adaptive_stream_lookup:flags.append("--adaptive-stream-lookup")
             if gpu and path.stat().st_size>gpu*1024**2:
                 flags.append("--stream-gpu")
                 if sys.platform=="win32" and path.stat().st_size>(gpu+ram)*1024**2:
                     flags.extend(["--direct","--prefetch"])
-                    if path.stat().st_size>=16*1024**3 and pins:flags.append("--prefer-pinned-io")
+                    if path.stat().st_size>=16*1024**3 and pins and adapter is None:flags.append("--prefer-pinned-io")
+        elif backend=="bundle-graph" and retain_generated_prefix:
+            flags.extend(["--prefix-cache","--retain-generated-prefix"])
+    if native_draft is not None:
+        if not fused_q8:raise ValueError("native draft requires fused Q8 Studio")
+        flags.extend(["--native-draft-model",str(native_draft[0]),"--native-draft-sha",native_draft[1]])
     if nvrtc:
         flags.extend(["--nvrtc", nvrtc])
         if pins:flags.extend(["--nvrtc-sha256",pins[0],"--nvrtc-builtins-sha256",pins[1]])
@@ -91,6 +136,46 @@ def local_api(port, token, path, payload=None, *, timeout=10, private=False):
             raise LocalAPIError(response.status,error)
         if not isinstance(data,dict):raise RuntimeError("Invalid local response.")
         return data
+    finally:conn.close()
+
+
+def local_stream(port,token,route,payload,on_progress,*,timeout=120):
+    """Authenticated, sequenced private desktop snapshots; no public SSE exposure."""
+    from .local_auth import request_header,response_proof,stream_frame_proof,RESPONSE_HEADER
+    path="/desktop/stream"
+    body=json.dumps({"route":route,"payload":payload},ensure_ascii=False,allow_nan=False).encode("utf-8")
+    authorization,nonce=request_header(token,"POST",path,body)
+    conn=http.client.HTTPConnection("127.0.0.1",port,timeout=timeout)
+    try:
+        conn.request("POST",path,body=body,headers={"Authorization":authorization,"Content-Type":"application/json"})
+        response=conn.getresponse()
+        if response.status!=200:
+            raw=response.read(2*1024*1024+1)
+            if len(raw)>2*1024*1024 or not hmac.compare_digest(response.getheader(RESPONSE_HEADER,""),response_proof(token,nonce,response.status,raw)):
+                raise RuntimeError("Local stream response identity could not be verified")
+            raise LocalAPIError(response.status,"desktop stream refused")
+        if response.getheader("Content-Type")!="application/x-ndjson":raise RuntimeError("Invalid local stream format")
+        seq=0;total=0;count=0
+        while seq<130:
+            raw=response.readline(2*1024*1024+1);total+=len(raw)
+            if not raw or len(raw)>2*1024*1024 or total>16*1024*1024 or not raw.endswith(b"\n"):raise RuntimeError("Incomplete or oversized desktop stream")
+            packet=json.loads(raw)
+            if not isinstance(packet,dict) or set(packet)!={"seq","frame","proof"} or type(packet["seq"]) is not int or packet["seq"]!=seq or not isinstance(packet["proof"],str):raise RuntimeError("Invalid desktop stream sequence")
+            frame=packet["frame"]
+            if not isinstance(frame,dict) or not hmac.compare_digest(packet["proof"],stream_frame_proof(token,nonce,seq,frame)):raise RuntimeError("Local stream frame identity could not be verified")
+            seq+=1
+            if frame.get("kind")=="token":
+                if set(frame)!={"kind","count","text"} or type(frame["count"]) is not int or frame["count"]!=count+1 or frame["count"]>128 or not isinstance(frame["text"],str):raise RuntimeError("Invalid desktop stream token")
+                count=frame["count"];on_progress(count,frame["text"])
+            elif frame.get("kind")=="final" and set(frame)=={"kind","result"} and isinstance(frame["result"],dict):
+                result=frame["result"];meta=result.get("neuraflux",result);tokens=meta.get("tokens")
+                if not isinstance(tokens,list) or len(tokens)!=count or not count:raise RuntimeError("Desktop stream final count mismatch")
+                return result
+            elif frame.get("kind")=="error" and set(frame)=={"kind","status","message"}:
+                if frame["status"] not in (400,408,503):raise RuntimeError("Invalid stream error")
+                raise LocalAPIError(frame["status"],str(frame["message"]))
+            else:raise RuntimeError("Invalid desktop stream frame")
+        raise RuntimeError("Desktop stream did not complete")
     finally:conn.close()
 
 

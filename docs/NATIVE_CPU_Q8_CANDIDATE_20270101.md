@@ -1,0 +1,11 @@
+# Native CPU Q8 — local candidate, 1 January 2027
+
+The native CPU matrix route uses an existing, SHA-256-pinned, MIT-licensed GGML b13368 runtime. It calls native Q8 multiplication for aligned RAM-resident matrices only, with the original GPU and disk tiers left untouched. It does not depend on llama.cpp as a server or download a library. A separate bounded graph-plan workspace is reused; repeated operations do not accumulate context allocations. The graph allocations and workspace fit a dedicated 1024 MiB reserve, subtracted from the engine's RAM budget, without reducing the 4096 MiB physical reserve.
+
+The pinned runtime is currently a laboratory-only selection via NEURAFLUX_NATIVE_CPU_Q8_RUNTIME, only on the exact Mistral Q8 digest and RTX 2050 route, with adequate resources and no adapter. Prefix caching, generated cache retention and speculation are disabled for this candidate because the CPU/GPU logits differ numerically; they must not be presented as bit-identical. Unavailable or mismatched runtime declines the route. Startup recovery selects the existing hybrid. The engine is serial and the shared native workspace is owner-thread-only.
+
+Evidence: 500 repeated synthetic graph operations with identical outputs and unchanged context size; real Mistral matrices b1.q and b1.up, 1/8 rows, 10 repeats per shape exact relative to the prior native implementation. Work buffer 4,736–35,200 bytes; context allocation unchanged. No model data is published. See NATIVE_CPU_Q8_REAL_MATRIX_20270101.json.
+
+Full Studio and large-model qualification remain pending. Hardware preflight on Nuno's PC was below the previously declared free RAM/VRAM admission thresholds (10,777 MiB free RAM, 3,284 MiB VRAM, GPU 62.03 C at 12:09 Paris). No GPU benchmark was launched. Do not interpret the matrix-level timings as full-model throughput or claim that this beats llama.cpp. Public 0.9.7 unchanged. Release only after the actual Studio, fair benchmark, full regression suite and installer verification pass. User approved release once validated and subsequent NeuraVium integration.
+
+Upstream ABI and license: https://github.com/ggml-org/llama.cpp/blob/7b923e60af99239b876f33c192b736623ab573cf/ggml/include/ggml-cpu.h ; see GGML_MIT_LICENSE.txt.

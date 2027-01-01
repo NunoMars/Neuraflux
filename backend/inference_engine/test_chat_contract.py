@@ -5,7 +5,7 @@ from unittest.mock import patch
 from .chat_contract import YI_TEMPLATE_SHA256,YI_TEMPLATE_ID,detect_template,render_yi,encode_yi,validate_messages
 from .conversation import MODES,make_payload,validate_history,format_metric
 from .auto_profile import auto_profile
-from .desktop_launcher import engine_ready,free_port,launch_command,local_api
+from .desktop_launcher import engine_ready,free_port,launch_command,local_api,local_stream
 from .standalone import available_ram,MIB
 from .spm_tokenizer import SpmTokenizer
 from .test_standalone import BACKEND,make_gguf
@@ -28,11 +28,29 @@ class ChatContractTest(unittest.TestCase):
         route,payload=make_payload("Yes",MODES[0],history,self.sha,2,128,290,YI_TEMPLATE_ID);self.assertEqual(route,"/v1/chat/completions");self.assertEqual(payload["messages"],messages[1:]);self.assertFalse(payload["stream"])
         route,payload=make_payload("Yes",MODES[0],history,self.sha,2,128,290);self.assertEqual(route,"/v1/generate-text");self.assertEqual(payload["text"],"User: Hello\nAssistant: OK\nUser: Yes\nAssistant:")
         self.assertEqual(format_metric(0),"0");self.assertEqual(format_metric(None),"Unavailable");self.assertEqual(format_metric(.001),"<0.01")
+    def test_generic_conversation_does_not_duplicate_emitted_leading_space(self):
+        turns=[{'role':'user','text':'Question','mode':MODES[0],'model_sha256':self.sha},{'role':'assistant','text':' Lisbon.','mode':MODES[0],'model_sha256':self.sha}]
+        route,payload=make_payload('Continue',MODES[0],turns,self.sha,4,128,290)
+        self.assertEqual(route,'/v1/generate-text')
+        self.assertEqual(payload['text'],'User: Question\nAssistant: Lisbon.\nUser: Continue\nAssistant:')
+        self.assertNotIn('Assistant:  Lisbon',payload['text'])
     def test_auto_profile_budget(self):
         profile=auto_profile(self.model,available_bytes=10000*MIB,gpu_info=(0,"CPU"),nvrtc_path="");self.assertEqual(profile.context,128);self.assertGreater(profile.ram_mib,0);self.assertLessEqual(profile.ram_mib+4096+128,10000);self.assertEqual(profile.gpu_mib,0)
         dll=Path(self.tmp.name)/"nvrtc64_120_0.dll";dll.write_bytes(b"mock runtime");(dll.parent/"nvrtc-builtins64_129.dll").write_bytes(b"mock companion")
         profile=auto_profile(self.model,available_bytes=10000*MIB,gpu_info=(4096,"GPU"),nvrtc_path=str(dll));self.assertEqual(profile.gpu_mib,2560);self.assertEqual(profile.backend,"hybrid")
         with self.assertRaises(MemoryError):auto_profile(self.model,available_bytes=4096*MIB,gpu_info=(0,"CPU"),nvrtc_path="")
+    def test_auto_prefill_reserves_and_fallback(self):
+        from .gguf import parse
+        from .auto_profile import automatic_prefill_block
+        h=parse(self.model)
+        self.assertEqual(automatic_prefill_block(h,128,6144,1792,self.model.stat().st_size,True),8)
+        self.assertEqual(automatic_prefill_block(h,128,6144,0,self.model.stat().st_size,False),4)
+        self.assertEqual(automatic_prefill_block(h,128,1024,1792,self.model.stat().st_size,True),4)
+        with patch("inference_engine.standalone.placement_for",side_effect=[{"disk_weights":10,"gpu_weights":20},{"disk_weights":11,"gpu_weights":20}]):
+            self.assertEqual(automatic_prefill_block(h,128,6144,1792,self.model.stat().st_size,True),4)
+        with patch("inference_engine.standalone.placement_for",side_effect=MemoryError):
+            self.assertEqual(automatic_prefill_block(h,128,6144,1792,self.model.stat().st_size,True),4)
+
     def test_explicit_nvrtc_pins_refuse_modified_files(self):
         from .auto_profile import installed_nvrtc
         directory=Path(self.tmp.name);dll=directory/"nvrtc64_120_0.dll";builtins=directory/"nvrtc-builtins64_129.dll";dll.write_bytes(b"mock runtime; never loaded");builtins.write_bytes(b"mock companion; never loaded")
@@ -120,17 +138,27 @@ class ChatContractTest(unittest.TestCase):
             from .native_studio import NativeStudio
             root=tk.Tk();root.withdraw()
         except Exception as exc:self.skipTest(f"Tk graphical display unavailable: {exc}")
-        ui=NativeStudio(root);errors=[];done=[];requests=[]
+        ui=NativeStudio(root);errors=[];done=[];requests=[];previewed=[];timeout_id=None
         def spy(port,token,path,payload=None,**kwargs):
             requests.append(path);return local_api(port,token,path,payload,**kwargs)
+        def stream_spy(port,token,path,payload,progress,**kwargs):
+            requests.append(path)
+            def observed(count,text):
+                progress(count,text)
+                if count==1:time.sleep(.35)
+            return local_stream(port,token,path,payload,observed,**kwargs)
         def finish(error=None):
+            if timeout_id is not None:
+                root.after_cancel(timeout_id)
             if error:errors.append(error)
             else:done.append(True)
             ui.stop();ui.dispose()
         def check_response():
             try:
-                if ui.busy:root.after(100,check_response);return
-                self.assertEqual(ui.turns[-1]["role"],"assistant",ui.notice.get());self.assertIn("/v1/chat/completions",requests);self.assertIn(ui.metrics["count"].get(),("1","2"))
+                if ui.busy:
+                    if ui.stream_preview:previewed.append(True);self.assertEqual(ui.turns[-1]['role'],'user')
+                    root.after(100,check_response);return
+                self.assertEqual(ui.turns[-1]["role"],"assistant",ui.notice.get());self.assertIn("/v1/chat/completions",requests);self.assertIn(ui.metrics["count"].get(),("1","2"));self.assertTrue(previewed);self.assertFalse(ui.stream_preview)
                 finish()
             except BaseException as exc:finish(exc)
         def check_ready():
@@ -141,8 +169,8 @@ class ChatContractTest(unittest.TestCase):
                 self.assertFalse(ui.advanced_open);self.assertFalse(ui.options_open);self.assertEqual(ui.mode.get(),MODES[0]);self.assertEqual(ui.info["chat_template"],YI_TEMPLATE_ID)
                 ui.max_tokens.set("2");ui.prompt.insert("1.0","Hello");ui.send_button.invoke();root.after(100,check_response)
             except BaseException as exc:finish(exc)
-        with patch("inference_engine.auto_profile.probe_gpu",return_value=(0,"CPU acceptance")),patch("tkinter.filedialog.askopenfilename",return_value=str(self.model)),patch("inference_engine.native_studio.local_api",side_effect=spy),patch("webbrowser.open_new_tab",side_effect=AssertionError("must not open browser")):
-            ui.select_button.invoke();root.after(100,check_ready);root.after(20000,lambda:finish(RuntimeError("native template route timed out")) if not done else None);root.mainloop()
+        with patch("inference_engine.auto_profile.probe_gpu",return_value=(0,"CPU acceptance")),patch("tkinter.filedialog.askopenfilename",return_value=str(self.model)),patch("inference_engine.native_studio.local_api",side_effect=spy),patch("inference_engine.native_studio.local_stream",side_effect=stream_spy),patch("webbrowser.open_new_tab",side_effect=AssertionError("must not open browser")):
+            ui.select_button.invoke();root.after(100,check_ready);timeout_id=root.after(20000,lambda:finish(RuntimeError("native template route timed out")) if not done else None);root.mainloop()
         if errors:raise errors[0]
         self.assertTrue(done)
 

@@ -27,10 +27,10 @@ BACKEND = Path(__file__).resolve().parents[1]
 ROOT = BACKEND.parent
 
 
-def make_gguf(path, *, text_vocab=False, config=None, quant_kind="q8_0", yi_chat=False):
+def make_gguf(path, *, text_vocab=False, config=None, quant_kind="q8_0", yi_chat=False,mistral_chat=False,tiny_chat=False):
     """Independent serializer for a tiny original model, GGUF v3/Q8_0 and FP32."""
-    if yi_chat:text_vocab=True
-    cfg = config or Config(290 if yi_chat else (288 if text_vocab else 64), 32, 1, 4, 2, 64, 128 if yi_chat else 32)
+    if yi_chat or mistral_chat or tiny_chat:text_vocab=True
+    cfg = config or Config(290 if yi_chat else (288 if text_vocab else 64), 32, 1, 4, 2, 64, 128 if yi_chat or mistral_chat or tiny_chat else 32)
     rng = np.random.default_rng(42)
     names = mapping(cfg)
 
@@ -73,6 +73,18 @@ def make_gguf(path, *, text_vocab=False, config=None, quant_kind="q8_0", yi_chat
             from .test_chat_contract import YI_TEMPLATE_FIXTURE
             md["tokenizer.chat_template"]=(8,s(YI_TEMPLATE_FIXTURE))
             md["tokenizer.ggml.add_bos_token"]=(7,n("?",False))
+            md["tokenizer.ggml.add_eos_token"]=(7,n("?",False))
+            md["tokenizer.ggml.add_space_prefix"]=(7,n("?",True))
+        if mistral_chat:
+            from .test_mistral_template import MISTRAL_TEMPLATE_FIXTURE
+            md["tokenizer.chat_template"]=(8,s(MISTRAL_TEMPLATE_FIXTURE))
+            md["tokenizer.ggml.add_bos_token"]=(7,n("?",True))
+            md["tokenizer.ggml.add_eos_token"]=(7,n("?",False))
+            md["tokenizer.ggml.add_space_prefix"]=(7,n("?",True))
+        if tiny_chat:
+            from .test_mistral_template import TINY_TEMPLATE_FIXTURE
+            md["tokenizer.chat_template"]=(8,s(TINY_TEMPLATE_FIXTURE))
+            md["tokenizer.ggml.add_bos_token"]=(7,n("?",True))
             md["tokenizer.ggml.add_eos_token"]=(7,n("?",False))
             md["tokenizer.ggml.add_space_prefix"]=(7,n("?",True))
     shapes = cfg.shapes()
