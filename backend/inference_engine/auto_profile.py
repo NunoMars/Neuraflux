@@ -30,6 +30,7 @@ class AutoProfile:
     fused_q8: bool=False
     native_cpu_runtime: str|None=None
     dual_nvme: tuple|None=None
+    yi34b_config: str|None=None
 
 
 def installed_nvrtc():
@@ -169,6 +170,7 @@ def automatic_retained_prefix(profile, digest, *, manual=False):
     if profile.adapter is not None:return False
     if profile.backend=="bundle-graph":return bool(not manual and digest.lower() in _RESIDENT_SHA and profile.nvrtc_pins)
     if profile.backend!="hybrid":return False
+    if getattr(profile,"yi34b_config",None) is not None:return not manual
     if profile.prefill_block == 8:return True
     if manual or profile.prefill_block != 4 or sys.platform != "win32":return False
     minimum = _RETAIN_FOUR.get(digest.lower())
@@ -203,6 +205,7 @@ def retry_auto_profile(profile, error, attempts, *, manual=False):
     No reduction of reserves, no retries after readiness, no manual override."""
     if manual or profile is None or profile.gpu_mib<=0 or type(attempts) is not int or not 0<=attempts<2:
         return None
+    if getattr(profile,"yi34b_config",None) is not None:return None
     if profile.dual_nvme is not None:
         detail=str(error).lower()
         if not any(word in detail for word in ("13b physical admission","host budget plus physical reserve not available","physical host reserve violated")):
@@ -330,3 +333,18 @@ def select_verified_dual_13b(profile,path,digest):
     return replace(profile,context=CONTEXT,ram_mib=total,gpu_mib=GPU,prefill_block=8,adaptive_stream_lookup=False,
                    fused_q8=True,native_cpu_runtime=None,dual_nvme=(str(pack),INDEX_SHA,str(runtime)),deadline_s=max(150,profile.deadline_s),
                    note="Verified 13B dual-drive accelerator selected; exact local mirror and CPU library pins; live admission required.")
+
+
+def select_verified_yi34b(profile,path,digest):
+    """Explicit locally provisioned profile; ordinary safe profile on refusal."""
+    source=os.environ.get('NEURAFLUX_YI34B_PROFILE')
+    if not source or sys.platform!='win32' or profile.adapter is not None or profile.backend!='hybrid':return profile
+    from .yi34b_route import TARGET_SHA,TOTAL,GPU,CONTEXT,PHYSICAL,read_config,gpu_sample,physical_disk_numbers
+    if digest.lower()!=TARGET_SHA:return profile
+    try:
+        config=read_config(source)
+        v,t,u=gpu_sample()
+        if profile.ram_mib<TOTAL or profile.gpu_mib<GPU or not profile.nvrtc_pins or available_ram()<PHYSICAL*MIB or v<3960 or t>62 or u>15 or physical_disk_numbers(path)&physical_disk_numbers(config['pack']):raise MemoryError('Yi34B admission')
+    except (OSError,ValueError,MemoryError,KeyError,OverflowError,RuntimeError,subprocess.SubprocessError):
+        return replace(profile,note=profile.note+' Optional Yi34B accelerator not admitted; standard profile selected.')
+    return replace(profile,context=CONTEXT,ram_mib=TOTAL,gpu_mib=GPU,prefill_block=16,adaptive_stream_lookup=True,fused_q8=False,native_cpu_runtime=None,dual_nvme=None,yi34b_config=str(Path(source).resolve()),deadline_s=max(600,profile.deadline_s),note='Experimental exact Yi34B dual-drive acceleration; CPU draft and live memory/thermal guards, local assets only.')

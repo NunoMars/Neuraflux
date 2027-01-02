@@ -21,6 +21,7 @@ class GeneralPinnedBorrowedGGUF(GGUFEngine):
         except BaseException:self.close();raise
     def _plan(self,ram_budget,gpu_budget,extra_work):
         largest=max(r['bytes'] for r in self.manifest['tensors'].values())
+        if self._elastic_plan is not None:largest=self._elastic_plan.direct_bytes
         self.borrow_work_reservation=max(extra_work,2*align(largest+ALIGN))
         return super()._plan(ram_budget,gpu_budget,self.borrow_work_reservation)
     def enable_pin(self,cap):

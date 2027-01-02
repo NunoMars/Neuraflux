@@ -118,8 +118,9 @@ def validate_options(args):
     if dual and any(v is None for v in dual_fields):raise ValueError("dual NVMe pack, index SHA, and CPU runtime must all be specified")
     adapter_fields=(getattr(args,"adapter_dir",None),getattr(args,"adapter_sha",None),getattr(args,"adapter_ram_mib",None))
     adapter_gpu=getattr(args,"adapter_gpu_mib",None)
+    yi34b=getattr(args,"yi34b_config",None)
     block=getattr(args,"prefill_block",4)
-    if type(block) is not int or block not in (4,8):raise ValueError("prefill block must be 4 or 8")
+    if type(block) is not int or block not in ((4,8,16) if yi34b else (4,8)):raise ValueError("prefill block must be 4 or 8; qualified Yi34B supports 16")
     # Narrow admission for the measured OpenLLaMA 13B NVMe candidate only.
     wide_borrowed=(getattr(args,"borrow_disk",False) and block==8 and
         args.sha256=="fad86df69188f5748f42d4e1b7f32f6bfb7291caf84803cf3e7c33b94bd3e1f3"
@@ -154,8 +155,8 @@ def validate_options(args):
         if not (hybrid_cache or graph_cache):raise ValueError("prefix cache requires ordinary hybrid batch-prefill or full-logit bundle graph without adapters")
     if getattr(args,"cpu_q4_block",False) and (args.cmd not in ("generate","serve") or args.backend!="hybrid" or args.gpu_mib or any(v is not None for v in adapter_fields) or getattr(args,"lookup",False) or getattr(args,"verified_stream_lookup",False)):
         raise ValueError("CPU Q4 block requires CPU-only hybrid without adapters or lookup")
-    if getattr(args,"adaptive_stream_lookup",False) and (not getattr(args,"verified_stream_lookup",False) or block!=8):
-        raise ValueError("adaptive stream lookup requires verified lookup and 8-row prefill")
+    if getattr(args,"adaptive_stream_lookup",False) and (not getattr(args,"verified_stream_lookup",False) or block not in ((8,16) if yi34b else (8,))):
+        raise ValueError("adaptive stream lookup requires verified lookup and qualified prefill")
     if getattr(args,"verified_stream_lookup",False):
         if args.cmd not in ("generate","serve") or args.backend!="hybrid" or not args.batch_prefill or getattr(args,"lookup",False) or (getattr(args,"q8_batch",False) and (block!=8 or getattr(args,"borrow_disk",False))) or any(v is not None for v in adapter_fields):
             raise ValueError("verified stream lookup requires ordinary hybrid batch-prefill without adapter")
@@ -194,6 +195,9 @@ def validate_options(args):
         if free<3960 or name!="NVIDIA GeForce RTX 2050" or available_ram()<HOST_PHYSICAL_MIN_MIB*MIB:
             raise MemoryError("native CPU Q8 residual physical admission")
         verify_layout(args.model,args.context)
+    if yi34b:
+        from .yi34b_route import admit as admit_yi34b
+        admit_yi34b(args)
     if dual:
         from .dual_route_13b import admit
         admit(args)
@@ -350,6 +354,7 @@ class LocalEngine:
         self.failed = False
         self.identity = model_identity(args.model)
         self.engine = self.device = None
+        self.yi34b=None;self.yi34b_watch=None
         self.native_draft=None;self.native_draft_status="not_requested";self.draft_identity=None;self.draft_bridge=None;self.draft_tokenizer=None
         self.tokenizer = None
         self.chat_template = None
@@ -364,6 +369,14 @@ class LocalEngine:
             if self.min_host_available < (args.ram_mib + args.reserve_ram_mib)*MIB + HOST_MARGIN:
                 raise MemoryError("host budget plus physical reserve not available")
             bound_header(args.model)
+            if getattr(args,"yi34b_config",None) is not None:
+                from .yi34b_route import prepare
+                prepare(self,args)
+                from .chat_contract import detect_template,encode_chat
+                self.chat_template=detect_template(args.model)
+                if self.chat_template:encode_chat(self.text_tokenizer(),[{"role":"user","content":"test"}],self.chat_template)
+                self.loaded_at=int(time.time());self.setup_s=time.monotonic()-started
+                self.guard();return
             placement_args=args
             has_adapter=getattr(args,"adapter_dir",None) is not None
             if getattr(args,"native_cpu_q8",None) is not None:
@@ -508,6 +521,7 @@ class LocalEngine:
         self.setup_s = time.monotonic() - started
 
     def guard(self, deadline=None):
+        if getattr(self,"yi34b_watch",None) is not None:self.yi34b_watch.check()
         canceled=getattr(self.args,"desktop_stop",None)
         if canceled is not None and canceled.is_set():raise RequestDeadline("desktop engine stopping")
         available = available_ram()
@@ -550,6 +564,7 @@ class LocalEngine:
         reader=getattr(engine,"direct_reader",None)
         borrowed_before=getattr(reader,"borrowed_bytes",0);copied_before=getattr(reader,"copied_bytes",0)
         lookup=getattr(self.args,"lookup",False)
+        if getattr(self,"yi34b",None) is not None and draft_proposer is None:draft_proposer=self.yi34b.proposer(prompt,count,"wide")
         if draft_proposer is not None and (not callable(draft_proposer) or not getattr(self.args,"verified_stream_lookup",False)):
             raise ValueError("private drafter requires verified streaming")
         if lookup and (stop_token is not None or on_token is not None):raise ValueError("lookup currently supports non-streamed token IDs only")
@@ -596,7 +611,8 @@ class LocalEngine:
                 decode_start = time.perf_counter()
                 if getattr(self.args,"verified_stream_lookup",False):
                     from .speculative import decode_verified_stream,history_draft
-                    v=decode_verified_stream(engine,logits,prompt,count,stop_token=stop_token,on_token=on_token,check=lambda:self.guard(deadline),adaptive_width=getattr(self.args,"adaptive_stream_lookup",False),proposer=draft_proposer or history_draft,max_consecutive_misses=3 if draft_proposer is not None and self.native_draft is None else 1)
+                    extra_lookup=dict(max_verification_width=16,retry_budget=2,retry_cooldown=2,initial_verification_width=16) if getattr(self,"yi34b",None) is not None else {}
+                    v=decode_verified_stream(engine,logits,prompt,count,stop_token=stop_token,on_token=on_token,check=lambda:self.guard(deadline),adaptive_width=getattr(self.args,"adaptive_stream_lookup",False),proposer=draft_proposer or history_draft,max_consecutive_misses=3 if draft_proposer is not None and self.native_draft is None else 1,**extra_lookup)
                     tokens=v["tokens"];lookup_digest=v["logits_sha256"]
                     lookup_receipt={k:v[k] for k in ("target_calls","verification_calls","extra_accepted","proposed_total","largest_width")}
                 else:
@@ -842,7 +858,7 @@ class Handler(BaseHTTPRequestHandler):
                          "gpu_budget_mib": args.gpu_mib, "host_available_mib": host_available,"native_draft_status":runtime.native_draft_status,"native_cpu_q8":getattr(runtime.args,"native_cpu_q8",None) is not None,"native_cpu_q8_residual":bool(getattr(runtime.engine,"correct_q8_residual",False)),
                          "gpu_peak_payload_bytes": runtime.device.peak if runtime.device is not None else None,
                          "deadline_s": args.deadline_s, "setup_s": runtime.setup_s, "chat_template": runtime.chat_template,
-                         "dual_nvme_active":bool(getattr(runtime.engine,"stripe_enabled",False)), "text_enabled": not getattr(args, "lookup", False), "prefix_cache":getattr(args,"prefix_cache",False),"pinned_io":getattr(runtime.engine,"pinned_bytes",0)>0,"pinned_host_bytes":getattr(runtime.engine,"pinned_bytes",0), "placement": runtime.placement})
+                         "dual_nvme_active":bool(getattr(runtime.engine,"stripe_enabled",False)), "yi34b_active":getattr(runtime,"yi34b",None) is not None, "text_enabled": not getattr(args, "lookup", False), "prefix_cache":getattr(args,"prefix_cache",False),"pinned_io":getattr(runtime.engine,"pinned_bytes",0)>0,"pinned_host_bytes":getattr(runtime.engine,"pinned_bytes",0), "placement": runtime.placement})
 
     def do_GET(self):
         if self.server.gui:
@@ -1006,7 +1022,7 @@ def parser():
             sub.add_argument("--reserve-ram-mib", type=int, default=4096)
             sub.add_argument("--deadline-s", type=int, default=120)
             sub.add_argument("--batch-prefill", action="store_true")
-            sub.add_argument("--prefill-block",type=int,choices=(4,8),default=4,help="experimental single-engine 8-position prefill")
+            sub.add_argument("--prefill-block",type=int,choices=(4,8,16),default=4,help="qualified 4/8-position or explicit Yi34B 16-position prefill")
             sub.add_argument("--tail-prefill-head",action="store_true",help="experimental prompt-only head elision; preserve full generated logits")
             sub.add_argument("--prefix-cache",action="store_true",help="Single explicit session: reuse full causal prefill blocks in existing KV; no persistence")
             sub.add_argument("--retain-generated-prefix",action="store_true",help="experimental reuse of full committed generated KV blocks within the same session")
@@ -1032,6 +1048,7 @@ def parser():
     subs.choices["serve-batch"].add_argument("--prefill-rows",type=int,choices=(4,8),default=4,help="experimental 8-row prefill (CPU or pinned general GPU only)")
     subs.choices["serve-batch"].add_argument("--pending-limit",type=int,default=8)
     subs.choices["serve-batch"].add_argument("--batch-window-ms",type=int,default=5)
+    subs.choices["serve"].add_argument("--yi34b-config",help="explicit pinned local Yi34B accelerator profile")
     subs.choices["serve"].add_argument("--native-draft-model",help="experimental local verified TinyLlama draft GGUF")
     subs.choices["serve"].add_argument("--native-draft-sha",help="immutable draft SHA-256")
     subs.choices["serve"].add_argument("--port", type=int, default=8765)

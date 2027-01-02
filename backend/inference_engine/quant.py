@@ -124,7 +124,7 @@ def open_quant(root):
 
 
 def single_prefill_reservation(cfg,rows):
-    if type(rows) is not int or rows not in (4,8):raise ValueError("single prefill block must be 4 or 8")
+    if type(rows) is not int or rows not in (4,8,16):raise ValueError("single prefill block must be 4, 8 or qualified 16")
     return (rows-4)*4*(32*max(cfg.ffn,cfg.width,cfg.vocab)+4*cfg.heads*cfg.context)
 
 
@@ -168,7 +168,12 @@ class QuantEngine(Engine):
     def __init__(self,root,*,ram_budget,gpu_budget=0,gpu=None,stream_gpu=False,extra_work=0,single_prefill_rows=4):
         self.root=Path(root);self.cfg,self.manifest=self._open(root);self.single_prefill_rows=single_prefill_rows;self.single_prefill_extra=single_prefill_reservation(self.cfg,single_prefill_rows)
         self.staging_bytes=max(r["bytes"] for k,r in self.manifest["tensors"].items() if len(r["shape"])==2 and k!="embed") if stream_gpu else 0
-        self.stream_ptr=None;self.stream_ops=0;self.stream_bytes=0
+        elastic=getattr(self,"_elastic_plan",None)
+        if elastic is not None:
+            if not stream_gpu or elastic.slot_bytes not in (elastic.stage_bytes,2*elastic.stage_bytes):raise ValueError("elastic stage engine contract")
+            self.staging_bytes=elastic.slot_bytes
+        self.stream_ptr=None;self.stream_ptr2=None;self.stream_ops=0;self.stream_bytes=0
+        self.stage_slot_bytes=self.staging_bytes if elastic is None else elastic.stage_bytes
         self.plan=self._plan(ram_budget,gpu_budget,extra_work)
         if (self.plan.gpu_weights or self.staging_bytes) and gpu is None:raise ValueError("GPU plan missing backend")
         self.gpu=gpu;self.packed_tier=None;self.selective_embed=False;self.reuse_cuda_scratch=True;self.cpu_q4_block=False;self.cpu_q4_ops=0
@@ -181,11 +186,19 @@ class QuantEngine(Engine):
                 elif tier=="gpu":
                     a=self._read(key);self.device[key]=gpu.upload(a);del a
             if self.plan.gpu_weights or self.staging_bytes:gpu.prepare_scratch(max(c.ffn,c.width),max(c.ffn,c.width,c.vocab))
-            if self.staging_bytes:self.stream_ptr=gpu.malloc(self.staging_bytes)
+            if self.staging_bytes:
+                self.stream_ptr=gpu.malloc(self.stage_slot_bytes)
+                if self.staging_bytes==2*self.stage_slot_bytes:self.stream_ptr2=gpu.malloc(self.stage_slot_bytes)
             self.reset()
         except BaseException:self.close();raise
 
     def _plan(self,ram_budget,gpu_budget,extra_work):
+        elastic=getattr(self,"_elastic_plan",None)
+        if elastic is not None:
+            from .packed import align,ALIGN
+            result=elastic.placement
+            if result.host_working_upper+result.ram_weights>ram_budget or result.gpu_scratch+result.gpu_weights>gpu_budget or extra_work>2*align(elastic.direct_bytes+ALIGN):raise MemoryError("elastic allocation bound")
+            return result
         return quant_plan(self.cfg,self.manifest,ram_budget,gpu_budget,staging=self.staging_bytes,extra_work=extra_work+self.single_prefill_extra)
 
     def _open(self,root):return open_quant(root)
@@ -198,6 +211,8 @@ class QuantEngine(Engine):
         super().close()
         if self.stream_ptr is not None:
             self.gpu.free(self.stream_ptr);self.stream_ptr=None
+        if self.stream_ptr2 is not None:
+            self.gpu.free(self.stream_ptr2);self.stream_ptr2=None
 
     def _read(self,key):
         a=self._load_encoded(key)
@@ -290,6 +305,9 @@ class QuantEngine(Engine):
         self.pos+=n
         return logits[0] if last else None
 
+    def batch_project(self,keys,x):
+        return tuple(self.batch_mv(key,x) for key in keys)
+
     def _batch_logits(self,tokens,positions,caches,*,observe_hidden=None,prefill_head="all"):
         """Shared calculation; each row reads exclusively its assigned causal KV."""
         c=self.cfg;n=len(tokens)
@@ -298,9 +316,10 @@ class QuantEngine(Engine):
             b=f"b{i}."
             w=self.weight(b+"attn_norm")
             x=np.array([self.rms(z,w) for z in v])
-            q=self.batch_mv(b+"q",x).reshape(n,c.heads,c.head_dim)
-            k=self.batch_mv(b+"k",x).reshape(n,c.kv_heads,c.head_dim)
-            val=self.batch_mv(b+"v",x).reshape(n,c.kv_heads,c.head_dim)
+            q0,k0,val0=self.batch_project((b+"q",b+"k",b+"v"),x)
+            q=q0.reshape(n,c.heads,c.head_dim)
+            k=k0.reshape(n,c.kv_heads,c.head_dim)
+            val=val0.reshape(n,c.kv_heads,c.head_dim)
             attended=np.empty_like(q)
             for j in range(n):
                 p=positions[j];kv=caches[j]
@@ -315,9 +334,9 @@ class QuantEngine(Engine):
             v+=self.batch_mv(b+"o",attended.reshape(n,-1))
             w=self.weight(b+"ffn_norm")
             x=np.array([self.rms(z,w) for z in v])
-            gate=self.batch_mv(b+"gate",x)
+            gate,up=self.batch_project((b+"gate",b+"up"),x)
             gate=gate/(1+np.exp(-np.clip(gate,-80,80)))
-            v+=self.batch_mv(b+"down",gate*self.batch_mv(b+"up",x))
+            v+=self.batch_mv(b+"down",gate*up)
             if observe_hidden is not None:observe_hidden(i+1,v)
         if prefill_head=="skip":
             if not np.all(np.isfinite(v)):raise FloatingPointError("invalid prefill hidden state")
