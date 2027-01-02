@@ -119,6 +119,7 @@ def validate_options(args):
     adapter_fields=(getattr(args,"adapter_dir",None),getattr(args,"adapter_sha",None),getattr(args,"adapter_ram_mib",None))
     adapter_gpu=getattr(args,"adapter_gpu_mib",None)
     yi34b=getattr(args,"yi34b_config",None)
+    compact13=getattr(args,"compact13_config",None)
     block=getattr(args,"prefill_block",4)
     if type(block) is not int or block not in ((4,8,16) if yi34b else (4,8)):raise ValueError("prefill block must be 4 or 8; qualified Yi34B supports 16")
     # Narrow admission for the measured OpenLLaMA 13B NVMe candidate only.
@@ -198,6 +199,9 @@ def validate_options(args):
     if yi34b:
         from .yi34b_route import admit as admit_yi34b
         admit_yi34b(args)
+    if compact13:
+        from .compact13_route import admit as admit_compact13
+        admit_compact13(args)
     if dual:
         from .dual_route_13b import admit
         admit(args)
@@ -355,6 +359,7 @@ class LocalEngine:
         self.identity = model_identity(args.model)
         self.engine = self.device = None
         self.yi34b=None;self.yi34b_watch=None
+        self.compact13=None;self.compact13_watch=None
         self.native_draft=None;self.native_draft_status="not_requested";self.draft_identity=None;self.draft_bridge=None;self.draft_tokenizer=None
         self.tokenizer = None
         self.chat_template = None
@@ -369,8 +374,11 @@ class LocalEngine:
             if self.min_host_available < (args.ram_mib + args.reserve_ram_mib)*MIB + HOST_MARGIN:
                 raise MemoryError("host budget plus physical reserve not available")
             bound_header(args.model)
-            if getattr(args,"yi34b_config",None) is not None:
-                from .yi34b_route import prepare
+            if getattr(args,"yi34b_config",None) is not None or getattr(args,"compact13_config",None) is not None:
+                if getattr(args,"compact13_config",None) is not None:
+                    from .compact13_route import prepare
+                else:
+                    from .yi34b_route import prepare
                 prepare(self,args)
                 from .chat_contract import detect_template,encode_chat
                 self.chat_template=detect_template(args.model)
@@ -522,6 +530,7 @@ class LocalEngine:
 
     def guard(self, deadline=None):
         if getattr(self,"yi34b_watch",None) is not None:self.yi34b_watch.check()
+        if getattr(self,"compact13_watch",None) is not None:self.compact13_watch.check()
         canceled=getattr(self.args,"desktop_stop",None)
         if canceled is not None and canceled.is_set():raise RequestDeadline("desktop engine stopping")
         available = available_ram()
@@ -564,7 +573,8 @@ class LocalEngine:
         reader=getattr(engine,"direct_reader",None)
         borrowed_before=getattr(reader,"borrowed_bytes",0);copied_before=getattr(reader,"copied_bytes",0)
         lookup=getattr(self.args,"lookup",False)
-        compact_tree=getattr(getattr(self,"yi34b",None),"policy",None)=="compact7" and draft_proposer is None
+        tree_sidecar=getattr(self,"compact13",None) or getattr(self,"yi34b",None)
+        compact_tree=getattr(tree_sidecar,"policy",None)=="compact7" and draft_proposer is None
         if getattr(self,"yi34b",None) is not None and draft_proposer is None and not compact_tree:draft_proposer=self.yi34b.proposer(prompt,count,"wide")
         if draft_proposer is not None and (not callable(draft_proposer) or not getattr(self.args,"verified_stream_lookup",False)):
             raise ValueError("private drafter requires verified streaming")
@@ -583,7 +593,7 @@ class LocalEngine:
             shared_generated=max(0,shared-self._prefix_prompt_len)
         self._prefix_session=None;self._prefix_tokens=();self._prefix_pos=0;self._prefix_prompt_len=0
         try:
-            if getattr(self.args,"dual_nvme_pack",None) is not None:engine.request_deadline=deadline
+            if getattr(self.args,"dual_nvme_pack",None) is not None or getattr(self,"compact13",None) is not None:engine.request_deadline=deadline
             self.guard(deadline)
             if lookup:
                 from .speculative import generate_greedy,DecisionMemory
@@ -615,7 +625,7 @@ class LocalEngine:
                     extra_lookup=dict(max_verification_width=16,retry_budget=2,retry_cooldown=2,initial_verification_width=16) if getattr(self,"yi34b",None) is not None else {}
                     if compact_tree:
                         from .tree_stream import decode_compact_tree
-                        v=decode_compact_tree(engine,logits,prompt,count,fetch=self.yi34b.tree_fetch(prompt,count),stop_token=stop_token,on_token=on_token,check=lambda:self.guard(deadline))
+                        v=decode_compact_tree(engine,logits,prompt,count,fetch=tree_sidecar.tree_fetch(prompt,count),stop_token=stop_token,on_token=on_token,check=lambda:self.guard(deadline))
                     else:
                         v=decode_verified_stream(engine,logits,prompt,count,stop_token=stop_token,on_token=on_token,check=lambda:self.guard(deadline),adaptive_width=getattr(self.args,"adaptive_stream_lookup",False),proposer=draft_proposer or history_draft,max_consecutive_misses=3 if draft_proposer is not None and self.native_draft is None else 1,**extra_lookup)
                     tokens=v["tokens"];lookup_digest=v["logits_sha256"]
@@ -645,7 +655,7 @@ class LocalEngine:
             self.failed = True
             raise
         finally:
-            if getattr(self.args,"dual_nvme_pack",None) is not None:engine.request_deadline=None
+            if getattr(self.args,"dual_nvme_pack",None) is not None or getattr(self,"compact13",None) is not None:engine.request_deadline=None
         elapsed = time.perf_counter() - start
         if cache_session is not None:
             self._prefix_session=cache_session;self._prefix_prompt_len=len(prompt);self._prefix_pos=engine.pos
@@ -863,7 +873,7 @@ class Handler(BaseHTTPRequestHandler):
                          "gpu_budget_mib": args.gpu_mib, "host_available_mib": host_available,"native_draft_status":runtime.native_draft_status,"native_cpu_q8":getattr(runtime.args,"native_cpu_q8",None) is not None,"native_cpu_q8_residual":bool(getattr(runtime.engine,"correct_q8_residual",False)),
                          "gpu_peak_payload_bytes": runtime.device.peak if runtime.device is not None else None,
                          "deadline_s": args.deadline_s, "setup_s": runtime.setup_s, "chat_template": runtime.chat_template,
-                         "dual_nvme_active":bool(getattr(runtime.engine,"stripe_enabled",False)), "yi34b_active":getattr(runtime,"yi34b",None) is not None, "text_enabled": not getattr(args, "lookup", False), "prefix_cache":getattr(args,"prefix_cache",False),"pinned_io":getattr(runtime.engine,"pinned_bytes",0)>0,"pinned_host_bytes":getattr(runtime.engine,"pinned_bytes",0), "placement": runtime.placement})
+                         "dual_nvme_active":bool(getattr(runtime.engine,"stripe_enabled",False)), "yi34b_active":getattr(runtime,"yi34b",None) is not None, "compact13_active":getattr(runtime,"compact13",None) is not None,"text_enabled": not getattr(args, "lookup", False), "prefix_cache":getattr(args,"prefix_cache",False),"pinned_io":getattr(runtime.engine,"pinned_bytes",0)>0,"pinned_host_bytes":getattr(runtime.engine,"pinned_bytes",0), "placement": runtime.placement})
 
     def do_GET(self):
         if self.server.gui:
@@ -1054,6 +1064,7 @@ def parser():
     subs.choices["serve-batch"].add_argument("--pending-limit",type=int,default=8)
     subs.choices["serve-batch"].add_argument("--batch-window-ms",type=int,default=5)
     subs.choices["serve"].add_argument("--yi34b-config",help="explicit pinned local Yi34B accelerator profile")
+    subs.choices["serve"].add_argument("--compact13-config",help="explicit pinned local OpenLLaMA 13B compact accelerator profile")
     subs.choices["serve"].add_argument("--native-draft-model",help="experimental local verified TinyLlama draft GGUF")
     subs.choices["serve"].add_argument("--native-draft-sha",help="immutable draft SHA-256")
     subs.choices["serve"].add_argument("--port", type=int, default=8765)

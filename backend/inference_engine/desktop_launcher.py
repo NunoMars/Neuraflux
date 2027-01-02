@@ -42,7 +42,7 @@ def adapter_selection(manifest, base_sha, ram_mib):
     return (str(path.parent.resolve()),hashlib.sha256(raw).hexdigest(),cap)
 
 
-def launch_command(model, sha, context, ram, gpu=0, nvrtc="", *, backend="hybrid", port=8765, deadline_s=120, desktop_private=False, pins=None, adapter=None, prefill_block=4, verified_stream_lookup=False, adaptive_stream_lookup=False, retain_generated_prefix=False, fused_q8=False, native_draft=None, native_cpu_runtime=None, dual_nvme=None, yi34b_config=None):
+def launch_command(model, sha, context, ram, gpu=0, nvrtc="", *, backend="hybrid", port=8765, deadline_s=120, desktop_private=False, pins=None, adapter=None, prefill_block=4, verified_stream_lookup=False, adaptive_stream_lookup=False, retain_generated_prefix=False, fused_q8=False, native_draft=None, native_cpu_runtime=None, dual_nvme=None, yi34b_config=None,compact13_config=None):
     path = Path(model).expanduser().resolve(strict=True)
     if not path.is_file() or path.suffix.lower() != ".gguf":
         raise ValueError("Please select a regular .gguf file.")
@@ -59,6 +59,9 @@ def launch_command(model, sha, context, ram, gpu=0, nvrtc="", *, backend="hybrid
     if yi34b_config is not None:
         if not desktop_private or backend!="hybrid" or prefill_block!=16 or not (verified_stream_lookup and adaptive_stream_lookup and retain_generated_prefix and pins) or adapter or dual_nvme or native_draft or native_cpu_runtime or fused_q8:raise ValueError("explicit Yi34B Studio route required")
         flags.extend(["--yi34b-config",str(yi34b_config),"--tail-prefill-head"])
+    if compact13_config is not None:
+        if not desktop_private or backend!="hybrid" or prefill_block!=8 or not (verified_stream_lookup and adaptive_stream_lookup and retain_generated_prefix and pins) or adapter or dual_nvme or native_draft or native_cpu_runtime or fused_q8 or yi34b_config:raise ValueError("explicit compact 13B Studio route required")
+        flags.extend(["--compact13-config",str(compact13_config),"--tail-prefill-head"])
     if dual_nvme is not None:
         if not desktop_private or backend!="hybrid" or not fused_q8 or not retain_generated_prefix or not pins or native_cpu_runtime or native_draft or adapter or verified_stream_lookup or adaptive_stream_lookup:
             raise ValueError("13B dual route requires private exact retained-prefix hybrid")

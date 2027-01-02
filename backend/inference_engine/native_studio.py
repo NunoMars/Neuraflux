@@ -6,7 +6,7 @@ from dataclasses import replace
 from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog,messagebox,ttk,simpledialog
-from .auto_profile import AutoProfile,auto_profile,automatic_retained_prefix,select_verified_resident,retry_auto_profile,select_verified_fused_q8,select_candidate_native_cpu_q8,select_verified_dual_13b,select_verified_yi34b
+from .auto_profile import AutoProfile,auto_profile,automatic_retained_prefix,select_verified_resident,retry_auto_profile,select_verified_fused_q8,select_candidate_native_cpu_q8,select_verified_dual_13b,select_verified_yi34b,select_verified_compact13
 from .desktop_launcher import LocalAPIError,parse_ready,launch_command,local_api,local_stream,adapter_selection
 
 from .conversation import MODES,HISTORY_LIMIT,HISTORY_BYTES,format_metric,make_payload,validate_history
@@ -299,7 +299,8 @@ class NativeStudio:
                     if profile.backend!="hybrid":raise ValueError("Fine-tuned Studio requires the hybrid backend.")
                     profile=replace(profile,adapter=selection,prefill_block=4,adaptive_stream_lookup=False,note=profile.note+" Fine-tuned adapter "+selection[1][:12]+"; verified against base. Conservative four-position prefill for adapters.")
                 if manual is None and manifest is None:
-                    profile=select_verified_resident(profile,path,actual);profile=select_verified_fused_q8(profile,path,actual);profile=select_candidate_native_cpu_q8(profile,path,actual);profile=select_verified_dual_13b(profile,path,actual);profile=select_verified_yi34b(profile,path,actual)
+                    profile=select_verified_resident(profile,path,actual);profile=select_verified_fused_q8(profile,path,actual);profile=select_candidate_native_cpu_q8(profile,path,actual);profile=select_verified_compact13(profile,path,actual)
+                    if profile.compact13_config is None:profile=select_verified_dual_13b(profile,path,actual);profile=select_verified_yi34b(profile,path,actual)
                 if not cancel.is_set():self.events.put(("prepared",session,str(path),actual,profile))
             except Exception as exc:
                 if not cancel.is_set():self.events.put(("prepare_error",session,str(exc)))
@@ -309,7 +310,7 @@ class NativeStudio:
         self.session+=1;self.preparing=False;self.loading=True;self.profile=profile;self.last_error="";self.info=None;self._clear_metrics();self.health_inflight=False;self.sha.set(digest);self.context.set(str(profile.context));self.ram.set(str(profile.ram_mib));self.gpu.set(str(profile.gpu_mib));self.nvrtc.set(profile.nvrtc);self.backend.set(profile.backend);self.deadline.set(str(profile.deadline_s));self.config_text.set(f"{profile.backend} · {profile.context} context\n{profile.ram_mib} MiB RAM budget · {profile.gpu_mib} MiB GPU\nSHA-256: {digest[:14]}…")
         self.notice.set(profile.note);self.connection.set("● Loading engine");self.progress.configure(mode="indeterminate");self.progress.start(12);self.progress_text.set("Loading model");self.started_at=time.perf_counter()
         try:
-            cmd=launch_command(path,digest,profile.context,profile.ram_mib,profile.gpu_mib,profile.nvrtc,backend=profile.backend,port=0,deadline_s=profile.deadline_s,desktop_private=True,pins=getattr(profile,"nvrtc_pins",None),adapter=profile.adapter,prefill_block=profile.prefill_block,verified_stream_lookup=getattr(profile,"adaptive_stream_lookup",False),adaptive_stream_lookup=getattr(profile,"adaptive_stream_lookup",False),retain_generated_prefix=(profile.native_cpu_runtime is None and automatic_retained_prefix(profile,digest,manual=self.manual.get())),fused_q8=profile.fused_q8,native_cpu_runtime=profile.native_cpu_runtime,dual_nvme=profile.dual_nvme,yi34b_config=profile.yi34b_config,native_draft=(str(self.native_draft_path),"da3087fb14aede55fde6eb81a0e55e886810e43509ec82ecdc7aa5d62a03b556") if self.native_draft_path is not None and self.native_draft_path.is_file() and profile.fused_q8 and profile.ram_mib>=7680 and profile.native_cpu_runtime is None and profile.dual_nvme is None and not self.manual.get() else None);token=secrets.token_urlsafe(32);env=dict(os.environ,NEURAFLUX_API_TOKEN=token);flags=getattr(subprocess,"CREATE_NO_WINDOW",0) if sys.platform=="win32" else 0
+            cmd=launch_command(path,digest,profile.context,profile.ram_mib,profile.gpu_mib,profile.nvrtc,backend=profile.backend,port=0,deadline_s=profile.deadline_s,desktop_private=True,pins=getattr(profile,"nvrtc_pins",None),adapter=profile.adapter,prefill_block=profile.prefill_block,verified_stream_lookup=getattr(profile,"adaptive_stream_lookup",False),adaptive_stream_lookup=getattr(profile,"adaptive_stream_lookup",False),retain_generated_prefix=(profile.native_cpu_runtime is None and automatic_retained_prefix(profile,digest,manual=self.manual.get())),fused_q8=profile.fused_q8,native_cpu_runtime=profile.native_cpu_runtime,dual_nvme=profile.dual_nvme,yi34b_config=profile.yi34b_config,compact13_config=profile.compact13_config,native_draft=(str(self.native_draft_path),"da3087fb14aede55fde6eb81a0e55e886810e43509ec82ecdc7aa5d62a03b556") if self.native_draft_path is not None and self.native_draft_path.is_file() and profile.fused_q8 and profile.ram_mib>=7680 and profile.native_cpu_runtime is None and profile.dual_nvme is None and not self.manual.get() else None);token=secrets.token_urlsafe(32);env=dict(os.environ,NEURAFLUX_API_TOKEN=token);flags=getattr(subprocess,"CREATE_NO_WINDOW",0) if sys.platform=="win32" else 0
             env.pop("NEURAFLUX_API_HISTORY_DB",None);env.pop("NEURAFLUX_REDIS_URL",None)
             child=subprocess.Popen(cmd,env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,encoding="utf-8",errors="replace",creationflags=flags)
         except Exception as exc:self.loading=False;self._idle(f"Cannot start engine: {exc}");return
@@ -328,6 +329,7 @@ class NativeStudio:
                 if info.get("status")!="ready" or info.get("model_sha256")!=digest or info.get("adapter_manifest_sha256")!=(profile.adapter[1] if profile.adapter else None):raise RuntimeError("Unexpected engine or adapter status")
                 if profile.dual_nvme is not None and not info.get("dual_nvme_active"):raise RuntimeError("Selected 13B dual-drive route not attested by child")
                 if profile.yi34b_config is not None and not info.get("yi34b_active"):raise RuntimeError("Selected Yi34B route not attested by child")
+                if profile.compact13_config is not None and not info.get("compact13_active"):raise RuntimeError("Selected 13B compact route not attested by child")
                 self.events.put(("ready",session,port,info))
             except Exception as exc:self.events.put(("startup_error",session,str(exc)))
         threading.Thread(target=read,daemon=True).start();threading.Thread(target=wait_ready,daemon=True).start()

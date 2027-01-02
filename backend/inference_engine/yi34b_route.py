@@ -98,23 +98,26 @@ class KillOnCloseJob:
 
 
 class DraftSidecar:
+    context=256;preload_mib=5120+DRAFT
     def __init__(self,config):
         self.proc=None;self.job=None;self.key=secrets.token_urlsafe(32);self.directory=config['runtime_dir'];self.model=config['draft_model']
         self.policy=config["policy"]
         from .gguf import parse,TOKENIZER_FIELDS
         self.metadata=parse(self.model,include_tokenizer=True)['metadata'];self.tokenizer_fields=TOKENIZER_FIELDS
-    def start(self,target):
+    def verify_target(self,target):
         from .gguf import parse
-        from .standalone import available_ram,model_identity
-        self.identity=model_identity(self.model)
         metadata=parse(target,include_tokenizer=True)['metadata']
         if any(metadata.get(k)!=self.metadata.get(k) for k in self.tokenizer_fields):raise ValueError('Yi34B draft vocabulary differs')
-        if available_ram()<(5120+DRAFT)*MIB:raise MemoryError('Yi34B sidecar reserve')
+    def start(self,target):
+        from .standalone import available_ram,model_identity
+        self.identity=model_identity(self.model)
+        self.verify_target(target)
+        if available_ram()<self.preload_mib*MIB:raise MemoryError('sidecar reserve')
         with socket.socket() as sock:sock.bind(('127.0.0.1',0));self.port=sock.getsockname()[1]
         server=self.directory/'llama-server.exe'
         try:
             self.job=KillOnCloseJob()
-            self.proc=subprocess.Popen([str(server),'-m',str(self.model),'-ngl','0','-t','4','-tb','4','-c','256','-np','1','--host','127.0.0.1','--port',str(self.port),'--api-key',self.key,'--no-webui','--no-context-shift','--no-warmup'],cwd=self.directory,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+            self.proc=subprocess.Popen([str(server),'-m',str(self.model),'-ngl','0','-t','4','-tb','4','-c',str(self.context),'-np','1','--host','127.0.0.1','--port',str(self.port),'--api-key',self.key,'--no-webui','--no-context-shift','--no-warmup'],cwd=self.directory,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
             self.job.attach(self.proc)
             t=time.monotonic()
             while time.monotonic()-t<40:
