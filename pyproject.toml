@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "neuraflux"
-version = "0.9.10"
+version = "0.9.11"
 description = "Experimental local GGUF execution engine across CPU, GPU, RAM and storage"
 readme = "README.md"
 requires-python = ">=3.15"
