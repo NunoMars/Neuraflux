@@ -13,12 +13,42 @@ TARGET_SHA='604ed72026eb835e2c7d5ceb22fb5c0c7a2f14b33a5e3235717507847265a4dd'
 DRAFT_SHA='e0671cd5607f38d8e6354a2d194e88ca98886a77c617b532367162d6efb25c8e'
 INDEX_SHA='575828c2ca264af72a36f79152ddce340d3b238e50ec12a10d6d9b6d880ac702'
 CPU_SHA='1104a0810fb2ee25f09d72840e2fed0170dceee7e30f83669355b790fb9fc1d1'
-TRAINED_ADAPTER_SHA='396ed52cf1b8b3af5a061b3f742c5020a6b256ebe802458fcfc4b8667d62d711';TRAINED_ADAPTER_MIB=64
+TRAINED_ADAPTER_MIB=64
 TOTAL=8832;COMPACT_TOTAL=7168;DRAFT=3008;GPU=2528;CONTEXT=256;PHYSICAL=TOTAL+4900
 EXPECTED=dict(ram_weights=5044695040,gpu_weights=2481991680,disk_weights=11938332672,host_working_upper=860672000,gpu_scratch=165488640)
 
 
 COMPACT_EXPECTED=dict(ram_weights=3285839872,gpu_weights=2481991680,disk_weights=13697187840,host_working_upper=860672000,gpu_scratch=165488640)
+
+
+def admit_compact_adapter(root,digest):
+    """Bounded schema-1 Yi34B LoRA metadata; payload is verified on load.
+
+    This experimental route only admits small value-projection overlays. The
+    CPU grouped-matrix path is excluded and actual tensor shapes/hashes are
+    verified independently by the engine before any generation.
+    """
+    import math,re
+    p=Path(root)/'manifest.json'
+    if p.is_symlink() or p.stat().st_size>1024*1024:raise ValueError('adapter manifest size/path')
+    raw=p.read_bytes()
+    if hashlib.sha256(raw).hexdigest()!=digest:raise ValueError('adapter manifest integrity')
+    m=json.loads(raw,object_pairs_hook=_unique_object)
+    if not isinstance(m,dict) or set(m)!={'schema','base_sha256','layout','targets'} or type(m['schema']) is not int or m['schema']!=1 or m['base_sha256']!=TARGET_SHA or m['layout']!='direct_gguf_rows':raise ValueError('compact adapter contract')
+    targets=m['targets']
+    if not isinstance(targets,dict) or not 1<=len(targets)<=60:raise ValueError('compact adapter targets')
+    payload=0
+    for k,row in targets.items():
+        if not re.fullmatch(r'b(?:[0-9]|[1-5][0-9])\.v',k) or not isinstance(row,dict) or set(row)!={'rank','alpha','A','B'}:raise ValueError('compact adapter target')
+        rank,alpha=row['rank'],row['alpha']
+        if type(rank) is not int or not 1<=rank<=4 or type(alpha) not in (int,float) or not math.isfinite(alpha) or abs(alpha)>32:raise ValueError('compact adapter rank/scale')
+        for name,n in (('A',4*rank*7168),('B',4*rank*1024)):
+            spec=row[name]
+            if not isinstance(spec,dict) or set(spec)!={'bytes','sha256'} or type(spec['bytes']) is not int or spec['bytes']!=n or not isinstance(spec['sha256'],str) or not re.fullmatch(r'[0-9a-f]{64}',spec['sha256']):raise ValueError('compact adapter tensor metadata')
+            payload+=n
+    if payload>TRAINED_ADAPTER_MIB*MIB:raise MemoryError('compact adapter budget')
+    return payload
+
 
 def prepare_mirror(model,destination):
     """Explicit local copy of authenticated Q4 tails, never writes the model."""
@@ -79,7 +109,9 @@ def admit(args,verify=False):
         raise ValueError('Yi34B route identity and qualified layout required')
     if any(getattr(args,x,None) for x in ('dual_nvme_pack','native_cpu_q8','native_draft_model','q8_batch','pinned_io','prefer_pinned_io','borrow_disk','lookup','cpu_q4_block','token_only')):raise ValueError('Yi34B route excludes other experimental backends')
     config=read_config(args.yi34b_config,verify=verify)
-    if adapted and (config['policy']!='compact7' or args.adapter_sha!=TRAINED_ADAPTER_SHA or args.adapter_ram_mib!=TRAINED_ADAPTER_MIB or args.adapter_gpu_mib is not None):raise ValueError('only the qualified local LoRA adapter is admitted to compact tree')
+    if adapted:
+        if config['policy']!='compact7' or args.adapter_ram_mib!=TRAINED_ADAPTER_MIB or args.adapter_gpu_mib is not None:raise ValueError('compact LoRA requires the qualified profile')
+        admit_compact_adapter(args.adapter_dir,args.adapter_sha)
     total=profile_total(config)+(TRAINED_ADAPTER_MIB if adapted else 0)
     if args.ram_mib!=total:raise ValueError("Yi34B profile budget mismatch")
     if physical_disk_numbers(args.model)&physical_disk_numbers(config['pack']):raise ValueError('Yi34B requires two independent disks')

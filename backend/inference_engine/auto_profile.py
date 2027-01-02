@@ -168,7 +168,7 @@ _RETAIN_FOUR = {
 
 def automatic_retained_prefix(profile, digest, *, manual=False):
     """Retain verified generated blocks without increasing the KV allocation."""
-    if profile.adapter is not None:return bool(not manual and profile.yi34b_config is not None and profile.adapter[1]=='396ed52cf1b8b3af5a061b3f742c5020a6b256ebe802458fcfc4b8667d62d711')
+    if profile.adapter is not None:return bool(not manual and profile.yi34b_config is not None and profile.adapter[2]==64)
     if profile.backend=="bundle-graph":return bool(not manual and digest.lower() in _RESIDENT_SHA and profile.nvrtc_pins)
     if profile.backend!="hybrid":return False
     if getattr(profile,"yi34b_config",None) is not None:return not manual
@@ -340,13 +340,14 @@ def select_verified_yi34b(profile,path,digest):
     """Explicit locally provisioned profile; ordinary safe profile on refusal."""
     source=os.environ.get('NEURAFLUX_YI34B_PROFILE')
     if not source or sys.platform!='win32' or profile.backend!='hybrid':return profile
-    from .yi34b_route import TARGET_SHA,TOTAL,GPU,CONTEXT,PHYSICAL,read_config,gpu_sample,physical_disk_numbers,profile_total,TRAINED_ADAPTER_SHA,TRAINED_ADAPTER_MIB
+    from .yi34b_route import TARGET_SHA,TOTAL,GPU,CONTEXT,PHYSICAL,read_config,gpu_sample,physical_disk_numbers,profile_total,admit_compact_adapter,TRAINED_ADAPTER_MIB
     if digest.lower()!=TARGET_SHA:return profile
     try:
         config=read_config(source);total=profile_total(config)
         adapter=profile.adapter
         if adapter is not None:
-            if adapter[1]!=TRAINED_ADAPTER_SHA or adapter[2]>TRAINED_ADAPTER_MIB or config['policy']!='compact7':return profile
+            if adapter[2]>TRAINED_ADAPTER_MIB or config['policy']!='compact7':return profile
+            admit_compact_adapter(adapter[0],adapter[1])
             adapter=(adapter[0],adapter[1],TRAINED_ADAPTER_MIB);total+=TRAINED_ADAPTER_MIB
         v,t,u=gpu_sample()
         if profile.ram_mib<total or profile.gpu_mib<GPU or not profile.nvrtc_pins or available_ram()<(total+4900)*MIB or v<3960 or t>62 or u>15 or physical_disk_numbers(path)&physical_disk_numbers(config['pack']):raise MemoryError('Yi34B admission')

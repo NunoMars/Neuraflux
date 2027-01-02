@@ -36,8 +36,29 @@ class Yi34BRouteTests(unittest.TestCase):
         with patch.dict(os.environ,{'NEURAFLUX_YI34B_PROFILE':'fixture.json'}),patch('inference_engine.auto_profile.sys.platform','win32'),patch('inference_engine.yi34b_route.read_config',return_value={'pack':'C:/pack','policy':'compact7'}),patch('inference_engine.yi34b_route.gpu_sample',return_value=(3962,55,0)),patch('inference_engine.auto_profile.available_ram',return_value=(COMPACT_TOTAL+4900)*MIB),patch('inference_engine.yi34b_route.physical_disk_numbers',side_effect=[{1},{0}]):
             q=select_verified_yi34b(p,'E:/model',TARGET_SHA);self.assertEqual(q.ram_mib,COMPACT_TOTAL);self.assertIsNotNone(q.yi34b_config)
     def test_select_qualified_adapter_and_retain_other_routes(self):
-        from .yi34b_route import COMPACT_TOTAL,TRAINED_ADAPTER_SHA,TRAINED_ADAPTER_MIB
+        from .yi34b_route import COMPACT_TOTAL,TRAINED_ADAPTER_MIB
         from .auto_profile import automatic_retained_prefix
-        p=AutoProfile(256,8960,2560,'fixture','hybrid',120,'fixture',('a','b'),adapter=('fixture',TRAINED_ADAPTER_SHA,8))
-        with patch.dict(os.environ,{'NEURAFLUX_YI34B_PROFILE':'fixture.json'}),patch('inference_engine.auto_profile.sys.platform','win32'),patch('inference_engine.yi34b_route.read_config',return_value={'pack':'C:/pack','policy':'compact7'}),patch('inference_engine.yi34b_route.gpu_sample',return_value=(3962,55,0)),patch('inference_engine.auto_profile.available_ram',return_value=(COMPACT_TOTAL+TRAINED_ADAPTER_MIB+4900)*MIB),patch('inference_engine.yi34b_route.physical_disk_numbers',side_effect=[{1},{0}]):
+        p=AutoProfile(256,8960,2560,'fixture','hybrid',120,'fixture',('a','b'),adapter=('fixture','a'*64,8))
+        with patch.dict(os.environ,{'NEURAFLUX_YI34B_PROFILE':'fixture.json'}),patch('inference_engine.auto_profile.sys.platform','win32'),patch('inference_engine.yi34b_route.read_config',return_value={'pack':'C:/pack','policy':'compact7'}),patch('inference_engine.yi34b_route.gpu_sample',return_value=(3962,55,0)),patch('inference_engine.yi34b_route.admit_compact_adapter',return_value=131072),patch('inference_engine.auto_profile.available_ram',return_value=(COMPACT_TOTAL+TRAINED_ADAPTER_MIB+4900)*MIB),patch('inference_engine.yi34b_route.physical_disk_numbers',side_effect=[{1},{0}]):
             q=select_verified_yi34b(p,'E:/model',TARGET_SHA);self.assertEqual(q.ram_mib,COMPACT_TOTAL+TRAINED_ADAPTER_MIB);self.assertEqual(q.adapter[2],TRAINED_ADAPTER_MIB);self.assertTrue(automatic_retained_prefix(q,TARGET_SHA))
+
+    def test_generic_compact_adapter_admission(self):
+        import hashlib,json
+        from .yi34b_route import admit_compact_adapter
+        row={'rank':4,'alpha':8.0,'A':{'bytes':114688,'sha256':'a'*64},'B':{'bytes':16384,'sha256':'b'*64}}
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)/'manifest.json'
+            def write(m):
+                b=json.dumps(m).encode();p.write_bytes(b);return hashlib.sha256(b).hexdigest()
+            m={'schema':1,'base_sha256':TARGET_SHA,'layout':'direct_gguf_rows','targets':{'b13.v':row}}
+            h=write(m);self.assertEqual(admit_compact_adapter(d,h),131072)
+            with self.assertRaises(ValueError):admit_compact_adapter(d,'0'*64)
+            for k in ('b60.v','b0.ffn_gate','b01.v'):
+                m['targets']={k:row};h=write(m)
+                with self.assertRaises(ValueError):admit_compact_adapter(d,h)
+            m['targets']={'b13.v':row};row['rank']=5;h=write(m)
+            with self.assertRaises(ValueError):admit_compact_adapter(d,h)
+            row['rank']=4;row['A']['bytes']-=4;h=write(m)
+            with self.assertRaises(ValueError):admit_compact_adapter(d,h)
+            row['A']['bytes']+=4;m['base_sha256']='0'*64;h=write(m)
+            with self.assertRaises(ValueError):admit_compact_adapter(d,h)
