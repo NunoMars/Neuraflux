@@ -336,7 +336,9 @@ class StandaloneTest(unittest.TestCase):
         with ZipFile(out1) as archive:
             self.assertNotIn("inference_engine/test_standalone.py", archive.namelist())
             self.assertEqual({name for name in archive.namelist() if not name.endswith(".py")},
-                             {"inference_engine/gui/index.html", "inference_engine/gui/app.js", "inference_engine/gui/style.css", "inference_engine/gui/neuraflux-logo.png", "inference_engine/gui/neuraflux-logo.svg", "inference_engine/gui/neuraflux-logo.ico", "inference_engine/gui/neuraflux-wordmark.svg"})
+                             {"inference_engine/gui/index.html", "inference_engine/gui/app.js", "inference_engine/gui/style.css", "inference_engine/gui/neuraflux-logo.png", "inference_engine/gui/neuraflux-logo.svg", "inference_engine/gui/neuraflux-logo.ico", "inference_engine/gui/neuraflux-wordmark.svg", "inference_engine/dual_13b_index.json"})
+            import hashlib
+            self.assertEqual(hashlib.sha256(archive.read("inference_engine/dual_13b_index.json")).hexdigest(), "f12cfb0fa30ba62ade424ab4109b64f133d327560c1448794f09602124a87d0e")
             self.assertIn("inference_engine/native_half_cuda.py", archive.namelist())
             self.assertIn("inference_engine/token_graph_cuda.py", archive.namelist())
             self.assertIn("inference_engine/bundle_graph_cuda.py", archive.namelist())

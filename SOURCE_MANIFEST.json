@@ -87,7 +87,7 @@
   "backend/inference_engine/test_sealed_subset.py": "90a695be0b251a10212ca9e67078cc3494c07d69b32338788c6894a5614e31de",
   "backend/inference_engine/test_single_prefill.py": "44ae09368705506c042aeecb3aee23f2e77b6d7cc8945c914919ba7624111822",
   "backend/inference_engine/test_spm_tokenizer_contract.py": "ce5b8a61633b1bd8536cea3d7815c88ba1713880899c1c076197600809b7fc29",
-  "backend/inference_engine/test_standalone.py": "5da3518e777b3e5c8f111ee298393923288caa1172c52b206c46d6a32c748c6c",
+  "backend/inference_engine/test_standalone.py": "7ac289bbc6f0cc4c9abf700610c585d2186fad2ca37c28c0a3fde0bdb6e7ecf4",
   "backend/inference_engine/test_startup_updates.py": "0db734acd5bf34403a069d3ea49f9f305706186185b0b1ba930fbae16ae1e576",
   "backend/inference_engine/test_tail_prefill_head.py": "3fc2a786623f5056a62425b1077a6f9d4e5551bd670a6356850839fcce494ce4",
   "backend/inference_engine/test_updater.py": "f6daf83dd0f9c7e9c9b0c3bfff5462383dc2ad4f3343a0d68f19c00d4bed502c",
