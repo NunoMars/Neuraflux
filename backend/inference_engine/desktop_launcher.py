@@ -60,7 +60,7 @@ def launch_command(model, sha, context, ram, gpu=0, nvrtc="", *, backend="hybrid
         if not desktop_private or backend!="hybrid" or prefill_block!=16 or not (verified_stream_lookup and adaptive_stream_lookup and retain_generated_prefix and pins) or (adapter and (adapter[1]!="396ed52cf1b8b3af5a061b3f742c5020a6b256ebe802458fcfc4b8667d62d711" or adapter[2]!=64)) or dual_nvme or native_draft or native_cpu_runtime or fused_q8:raise ValueError("explicit Yi34B Studio route required")
         flags.extend(["--yi34b-config",str(yi34b_config),"--tail-prefill-head"])
     if compact13_config is not None:
-        if not desktop_private or backend!="hybrid" or prefill_block!=8 or not (verified_stream_lookup and adaptive_stream_lookup and retain_generated_prefix and pins) or adapter or dual_nvme or native_draft or native_cpu_runtime or fused_q8 or yi34b_config:raise ValueError("explicit compact 13B Studio route required")
+        if not desktop_private or backend!="hybrid" or prefill_block!=8 or not (verified_stream_lookup and adaptive_stream_lookup and retain_generated_prefix and pins) or dual_nvme or native_draft or native_cpu_runtime or fused_q8 or yi34b_config:raise ValueError("explicit compact 13B Studio route required")
         flags.extend(["--compact13-config",str(compact13_config),"--tail-prefill-head"])
     if dual_nvme is not None:
         if not desktop_private or backend!="hybrid" or not fused_q8 or not retain_generated_prefix or not pins or native_cpu_runtime or native_draft or adapter or verified_stream_lookup or adaptive_stream_lookup:

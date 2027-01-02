@@ -21,8 +21,8 @@ EXPECTED=dict(ram_weights=5044695040,gpu_weights=2481991680,disk_weights=1193833
 COMPACT_EXPECTED=dict(ram_weights=3285839872,gpu_weights=2481991680,disk_weights=13697187840,host_working_upper=860672000,gpu_scratch=165488640)
 
 
-def admit_compact_adapter(root,digest):
-    """Bounded schema-1 Yi34B LoRA metadata; payload is verified on load.
+def admit_value_lora(root,digest,*,base_sha,layers,input_width,output_width):
+    """Bounded schema-1 value projection LoRA metadata; payload is verified on load.
 
     This experimental route only admits small value-projection overlays. The
     CPU grouped-matrix path is excluded and actual tensor shapes/hashes are
@@ -34,21 +34,25 @@ def admit_compact_adapter(root,digest):
     raw=p.read_bytes()
     if hashlib.sha256(raw).hexdigest()!=digest:raise ValueError('adapter manifest integrity')
     m=json.loads(raw,object_pairs_hook=_unique_object)
-    if not isinstance(m,dict) or set(m)!={'schema','base_sha256','layout','targets'} or type(m['schema']) is not int or m['schema']!=1 or m['base_sha256']!=TARGET_SHA or m['layout']!='direct_gguf_rows':raise ValueError('compact adapter contract')
+    if not isinstance(m,dict) or set(m)!={'schema','base_sha256','layout','targets'} or type(m['schema']) is not int or m['schema']!=1 or m['base_sha256']!=base_sha or m['layout']!='direct_gguf_rows':raise ValueError('compact adapter contract')
     targets=m['targets']
-    if not isinstance(targets,dict) or not 1<=len(targets)<=60:raise ValueError('compact adapter targets')
+    if not isinstance(targets,dict) or not 1<=len(targets)<=layers:raise ValueError('compact adapter targets')
     payload=0
     for k,row in targets.items():
-        if not re.fullmatch(r'b(?:[0-9]|[1-5][0-9])\.v',k) or not isinstance(row,dict) or set(row)!={'rank','alpha','A','B'}:raise ValueError('compact adapter target')
+        match=re.fullmatch(r'b(0|[1-9][0-9]*)\.v',k)
+        if not match or int(match[1])>=layers or not isinstance(row,dict) or set(row)!={'rank','alpha','A','B'}:raise ValueError('compact adapter target')
         rank,alpha=row['rank'],row['alpha']
         if type(rank) is not int or not 1<=rank<=4 or type(alpha) not in (int,float) or not math.isfinite(alpha) or abs(alpha)>32:raise ValueError('compact adapter rank/scale')
-        for name,n in (('A',4*rank*7168),('B',4*rank*1024)):
+        for name,n in (('A',4*rank*input_width),('B',4*rank*output_width)):
             spec=row[name]
             if not isinstance(spec,dict) or set(spec)!={'bytes','sha256'} or type(spec['bytes']) is not int or spec['bytes']!=n or not isinstance(spec['sha256'],str) or not re.fullmatch(r'[0-9a-f]{64}',spec['sha256']):raise ValueError('compact adapter tensor metadata')
             payload+=n
     if payload>TRAINED_ADAPTER_MIB*MIB:raise MemoryError('compact adapter budget')
     return payload
 
+
+def admit_compact_adapter(root,digest):
+    return admit_value_lora(root,digest,base_sha=TARGET_SHA,layers=60,input_width=7168,output_width=1024)
 
 def prepare_mirror(model,destination):
     """Explicit local copy of authenticated Q4 tails, never writes the model."""

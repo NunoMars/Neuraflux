@@ -120,7 +120,7 @@ def validate_options(args):
     adapter_gpu=getattr(args,"adapter_gpu_mib",None)
     yi34b=getattr(args,"yi34b_config",None)
     compact13=getattr(args,"compact13_config",None)
-    compact_adapter=bool(yi34b and getattr(args,'adapter_dir',None) and getattr(args,'adapter_sha',None) and getattr(args,'adapter_ram_mib',None)==64)
+    compact_adapter=bool((yi34b or compact13) and getattr(args,'adapter_dir',None) and getattr(args,'adapter_sha',None) and getattr(args,'adapter_ram_mib',None)==64)
     block=getattr(args,"prefill_block",4)
     if type(block) is not int or block not in ((4,8,16) if yi34b else (4,8)):raise ValueError("prefill block must be 4 or 8; qualified Yi34B supports 16")
     # Narrow admission for the measured OpenLLaMA 13B NVMe candidate only.
