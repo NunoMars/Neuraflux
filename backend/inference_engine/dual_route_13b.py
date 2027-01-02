@@ -1,6 +1,7 @@
 """Explicit qualified 13B serving route; no automatic pack creation."""
 import ctypes as C,hashlib,json,shutil,struct,sys
 from pathlib import Path
+from contextlib import contextmanager
 from .dual_nvme_gguf import DualNvmeGGUF,DualNvmeCuda,_regular_path
 from .native_cpu_q8 import NativeCPUQ8GGUF
 from .native_cpu_low_memory import tier_digest
@@ -28,6 +29,31 @@ def choose_dual_total(profile_cap,samples):
     if not admitted:raise MemoryError("13B physical admission")
     return max(admitted)
 
+
+@contextmanager
+def dual_host_load_reservation():
+    """One host-wide dual-drive model construction at a time, before admission.
+
+    An abandoned lock is acquired normally; RAM is rechecked by the new owner.
+    A second process fails closed rather than planning against unallocated RAM.
+    The lock is released after construction, when allocations are observable.
+    """
+    if sys.platform!="win32":raise ValueError("requires Windows dual host reservation")
+    k=C.WinDLL('kernel32',use_last_error=True)
+    k.CreateMutexW.argtypes=[C.c_void_p,C.c_int,C.c_wchar_p];k.CreateMutexW.restype=C.c_void_p
+    k.WaitForSingleObject.argtypes=[C.c_void_p,C.c_uint32];k.WaitForSingleObject.restype=C.c_uint32
+    k.ReleaseMutex.argtypes=[C.c_void_p];k.ReleaseMutex.restype=C.c_int
+    k.CloseHandle.argtypes=[C.c_void_p];k.CloseHandle.restype=C.c_int
+    h=k.CreateMutexW(None,False,r"Global\NeurafluxDual13BHostLoad-v1")
+    if not h:raise MemoryError("13B dual host reservation unavailable")
+    acquired=False
+    try:
+        acquired=k.WaitForSingleObject(h,0) in (0,0x80)
+        if not acquired:raise MemoryError("13B dual host reservation busy")
+        yield
+    finally:
+        if acquired:k.ReleaseMutex(h)
+        k.CloseHandle(h)
 
 def physical_disk_numbers(path):
     """Authenticated local drive-letter volumes must have disjoint physical extents."""

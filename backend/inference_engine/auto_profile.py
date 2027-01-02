@@ -201,8 +201,21 @@ def select_verified_resident(profile, path, digest):
 def retry_auto_profile(profile, error, attempts, *, manual=False):
     """Bounded automatic recovery: lower admitted GPU payload before CPU fallback.
     No reduction of reserves, no retries after readiness, no manual override."""
-    if manual or profile is None or profile.dual_nvme is not None or profile.gpu_mib<=0 or type(attempts) is not int or not 0<=attempts<2:
+    if manual or profile is None or profile.gpu_mib<=0 or type(attempts) is not int or not 0<=attempts<2:
         return None
+    if profile.dual_nvme is not None:
+        detail=str(error).lower()
+        if not any(word in detail for word in ("13b physical admission","host budget plus physical reserve not available","physical host reserve violated")):
+            return None
+        from .dual_route_13b import PROFILES
+        try:
+            free=available_ram()//MIB
+            lower=[t for t,p in PROFILES.items() if t<profile.ram_mib and free>=p['physical']]
+        except (RuntimeError,OSError,MemoryError,ValueError):
+            return None
+        if not lower:return None
+        total=max(lower)
+        return replace(profile,ram_mib=total,note=f"13B host admission changed; retrying the lower verified {total} MiB profile with unchanged reserves.")
     if profile.native_cpu_runtime is not None and attempts==0:
         from .native_cpu_low_memory import WEIGHT_MIB
         return replace(profile,ram_mib=WEIGHT_MIB,native_cpu_runtime=None,adaptive_stream_lookup=False,
@@ -292,7 +305,7 @@ def select_verified_dual_13b(profile,path,digest):
     """
     pack=os.environ.get("NEURAFLUX_DUAL_NVME_PACK")
     if not pack or sys.platform!="win32" or profile.adapter is not None or profile.backend!="hybrid":return profile
-    from .dual_route_13b import SHA,INDEX_SHA,TOTAL,GPU,CONTEXT,PHYSICAL,EXPANDED_TOTAL,choose_dual_total,verify_mirror_payload,verify_cpu_runtime,physical_disk_numbers,_regular_path
+    from .dual_route_13b import SHA,INDEX_SHA,TOTAL,GPU,CONTEXT,PHYSICAL,LOW_TOTAL,choose_dual_total,verify_mirror_payload,verify_cpu_runtime,physical_disk_numbers,_regular_path
     if digest.lower()!=SHA:return profile
     runtime=os.environ.get("NEURAFLUX_DUAL_NVME_CPU_RUNTIME") or installed_native_cpu_runtime()
     try:
@@ -310,9 +323,9 @@ def select_verified_dual_13b(profile,path,digest):
         samples=[]
         for i in range(6):
             samples.append(available_ram())
-            if i<5 and profile.ram_mib>=EXPANDED_TOTAL:time.sleep(.2)
+            if i<5 and profile.ram_mib>=LOW_TOTAL:time.sleep(.2)
         total=choose_dual_total(profile.ram_mib,samples)
-    except (OSError,ValueError,MemoryError,KeyError,OverflowError):
+    except (OSError,ValueError,MemoryError,KeyError,OverflowError,RuntimeError):
         return replace(profile,note=profile.note+" Optional 13B dual-drive route not admitted; standard profile selected.")
     return replace(profile,context=CONTEXT,ram_mib=total,gpu_mib=GPU,prefill_block=8,adaptive_stream_lookup=False,
                    fused_q8=True,native_cpu_runtime=None,dual_nvme=(str(pack),INDEX_SHA,str(runtime)),deadline_s=max(150,profile.deadline_s),
