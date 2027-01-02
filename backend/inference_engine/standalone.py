@@ -662,7 +662,7 @@ class LocalEngine:
         if self.args.backend in ("token-graph","bundle-graph"):
             logical_bytes = 0
         return {"tokens": tokens, "model_sha256": self.args.sha256, "mode": "greedy_token_ids", "backend": self.args.backend,
-                "dual_nvme_active":bool(getattr(engine,"stripe_enabled",False)),"dual_nvme_active_payload_bytes":getattr(engine,"stripe_active_payload",0),
+                "dual_nvme_active":bool(getattr(engine,"stripe_enabled",False)),"dual_nvme_active_payload_bytes":getattr(engine,"stripe_active_payload",getattr(engine,"active_stripe_payload",0)),
                 "prefix_cache_tokens":shared,"prefix_cache_generated_tokens":shared_generated,"prefill_head_skipped_blocks":head_skipped,"prefill_calls":prefill_calls,"prefill_block":block, "logits_sha256": lookup_digest if lookup_receipt is not None else (None if token_only else trace.hexdigest()), "lookup":lookup_receipt, "q8_batch_calls":getattr(engine,"batch_calls",0)-batch_before,"token_only": token_only, "cpu_q4_block_ops":getattr(engine,"cpu_q4_ops",0)-cpu_q4_before, "native_cpu_q8_matrix_calls":getattr(engine,"cpu_matrix_calls",0)-cpu_matrix_before, "native_cpu_q8_batch_rows":getattr(engine,"cpu_batch_row_ops",0)-cpu_batch_before, "native_cpu_q8_residual":bool(getattr(engine,"correct_q8_residual",False)), "setup_s": self.setup_s,
                 "prefill_s": prefill, "decode_s": decode, "generation_s": elapsed,
                 "tokens_per_generation_s": len(tokens)/elapsed if elapsed>0 else None,
