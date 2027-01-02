@@ -42,7 +42,7 @@ def adapter_selection(manifest, base_sha, ram_mib):
     return (str(path.parent.resolve()),hashlib.sha256(raw).hexdigest(),cap)
 
 
-def launch_command(model, sha, context, ram, gpu=0, nvrtc="", *, backend="hybrid", port=8765, deadline_s=120, desktop_private=False, pins=None, adapter=None, prefill_block=4, verified_stream_lookup=False, adaptive_stream_lookup=False, retain_generated_prefix=False, fused_q8=False, native_draft=None, native_cpu_runtime=None):
+def launch_command(model, sha, context, ram, gpu=0, nvrtc="", *, backend="hybrid", port=8765, deadline_s=120, desktop_private=False, pins=None, adapter=None, prefill_block=4, verified_stream_lookup=False, adaptive_stream_lookup=False, retain_generated_prefix=False, fused_q8=False, native_draft=None, native_cpu_runtime=None, dual_nvme=None):
     path = Path(model).expanduser().resolve(strict=True)
     if not path.is_file() or path.suffix.lower() != ".gguf":
         raise ValueError("Please select a regular .gguf file.")
@@ -56,7 +56,10 @@ def launch_command(model, sha, context, ram, gpu=0, nvrtc="", *, backend="hybrid
         if backend!="hybrid":raise ValueError("Studio adapter supports hybrid backend only")
         directory,digest,cap=adapter
         flags.extend(["--adapter-dir",directory,"--adapter-sha",digest,"--adapter-ram-mib",str(cap)])
-    if fused_q8 and (not desktop_private or backend!="hybrid" or not gpu or adapter is not None or prefill_block!=8 or path.stat().st_size>(gpu+ram)*1024**2):
+    if dual_nvme is not None:
+        if not desktop_private or backend!="hybrid" or not fused_q8 or not retain_generated_prefix or not pins or native_cpu_runtime or native_draft or adapter or verified_stream_lookup or adaptive_stream_lookup:
+            raise ValueError("13B dual route requires private exact retained-prefix hybrid")
+    if fused_q8 and (not desktop_private or backend!="hybrid" or not gpu or adapter is not None or prefill_block!=8 or (dual_nvme is None and path.stat().st_size>(gpu+ram)*1024**2)):
         raise ValueError("fused Q8 Studio requires admitted eight-row RAM/GPU hybrid without adapter")
     if desktop_private:
         if port!=0:raise ValueError("desktop engine must bind its own port")
@@ -69,6 +72,9 @@ def launch_command(model, sha, context, ram, gpu=0, nvrtc="", *, backend="hybrid
                     raise ValueError("native CPU route cannot use exact speculative or prefix reuse options")
                 flags.extend(["--native-cpu-q8",str(native_cpu_runtime)])
             if fused_q8:flags.append("--q8-batch")
+            if dual_nvme is not None:
+                pack,index,runtime=dual_nvme
+                flags.extend(["--dual-nvme-pack",pack,"--dual-nvme-index-sha",index,"--dual-nvme-cpu-runtime",runtime,"--tail-prefill-head"])
             if retain_generated_prefix:flags.append("--retain-generated-prefix")
             if verified_stream_lookup:flags.append("--verified-stream-lookup")
             if adaptive_stream_lookup:flags.append("--adaptive-stream-lookup")
@@ -76,7 +82,7 @@ def launch_command(model, sha, context, ram, gpu=0, nvrtc="", *, backend="hybrid
                 flags.append("--stream-gpu")
                 if sys.platform=="win32" and path.stat().st_size>(gpu+ram)*1024**2:
                     flags.extend(["--direct","--prefetch"])
-                    if path.stat().st_size>=16*1024**3 and pins and adapter is None:flags.append("--prefer-pinned-io")
+                    if dual_nvme is None and path.stat().st_size>=16*1024**3 and pins and adapter is None:flags.append("--prefer-pinned-io")
         elif backend=="bundle-graph" and retain_generated_prefix:
             flags.extend(["--prefix-cache","--retain-generated-prefix"])
     if native_draft is not None:

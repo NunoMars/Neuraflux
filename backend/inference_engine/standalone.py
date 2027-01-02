@@ -113,6 +113,9 @@ def validate_options(args):
         raise ValueError("prefetch requires --direct")
     if args.direct and sys.platform != "win32" and args.cmd != "inspect":
         raise ValueError("native uncached reads are currently Windows-only")
+    dual_fields=(getattr(args,"dual_nvme_pack",None),getattr(args,"dual_nvme_index_sha",None),getattr(args,"dual_nvme_cpu_runtime",None))
+    dual=any(v is not None for v in dual_fields)
+    if dual and any(v is None for v in dual_fields):raise ValueError("dual NVMe pack, index SHA, and CPU runtime must all be specified")
     adapter_fields=(getattr(args,"adapter_dir",None),getattr(args,"adapter_sha",None),getattr(args,"adapter_ram_mib",None))
     adapter_gpu=getattr(args,"adapter_gpu_mib",None)
     block=getattr(args,"prefill_block",4)
@@ -128,7 +131,7 @@ def validate_options(args):
             "retain_generated_prefix","prefix_cache","pinned_io","prefer_pinned_io","native_cpu_q8","native_draft_model")))
     if block==8 and (args.cmd not in ("generate","serve") or args.backend!="hybrid" or not args.batch_prefill or getattr(args,"lookup",False) or (getattr(args,"borrow_disk",False) and not wide_borrowed)):
         raise ValueError("8-row prefill requires single hybrid batch-prefill without legacy lookup or borrowed disk")
-    if getattr(args,"tail_prefill_head",False) and (args.cmd not in ("generate","serve") or args.backend!="hybrid" or not args.batch_prefill or getattr(args,"lookup",False) or getattr(args,"q8_batch",False) or any(v is not None for v in adapter_fields) or adapter_gpu is not None):
+    if getattr(args,"tail_prefill_head",False) and (args.cmd not in ("generate","serve") or args.backend!="hybrid" or not args.batch_prefill or getattr(args,"lookup",False) or (getattr(args,"q8_batch",False) and not dual) or any(v is not None for v in adapter_fields) or adapter_gpu is not None):
         raise ValueError("tail-only prompt head requires ordinary hybrid batch-prefill without adapters")
     if getattr(args,"pinned_io",False) or getattr(args,"prefer_pinned_io",False):
         if getattr(args,"pinned_io",False) and getattr(args,"prefer_pinned_io",False):raise ValueError("choose one pinned IO policy")
@@ -191,6 +194,9 @@ def validate_options(args):
         if free<3960 or name!="NVIDIA GeForce RTX 2050" or available_ram()<HOST_PHYSICAL_MIN_MIB*MIB:
             raise MemoryError("native CPU Q8 residual physical admission")
         verify_layout(args.model,args.context)
+    if dual:
+        from .dual_route_13b import admit
+        admit(args)
     draft_model=getattr(args,"native_draft_model",None);draft_sha=getattr(args,"native_draft_sha",None)
     if draft_model is not None or draft_sha is not None:
         from .native_graph_draft import TARGET_SHA,DRAFT_SHA
@@ -245,6 +251,9 @@ def placement_for(args, cfg, manifest):
                   if len(r["shape"]) == 2 and key != "embed") if args.stream_gpu else 0
     extra = (max_weight + 2*ALIGN + (max_weight if args.prefetch else 0)) if args.direct else 0
     if getattr(args,"pinned_io",False) or getattr(args,"prefer_pinned_io",False) or getattr(args,"borrow_disk",False):extra=max(extra,2*align(max_weight+ALIGN))
+    if getattr(args,"dual_nvme_pack",None) is not None:
+        from .dual_route_13b import placement_extra
+        extra=placement_extra(manifest,extra)
     extra+=single_prefill_reservation(cfg,getattr(args,"prefill_block",4))
     batch_extra=16*(max(cfg.width,cfg.ffn)+max(cfg.width,cfg.ffn,cfg.vocab)) if getattr(args,"q8_batch",False) else 0
     if batch_extra>=args.gpu_mib*MIB and batch_extra:raise MemoryError("Q8 batch scratch exceeds GPU cap")
@@ -358,6 +367,10 @@ class LocalEngine:
                 if available_ram()<HOST_PHYSICAL_MIN_MIB*MIB:
                     raise MemoryError("native CPU Q8 residual physical admission")
                 placement_args=argparse.Namespace(**vars(args));placement_args.ram_mib-=1024
+            if getattr(args,"dual_nvme_pack",None) is not None:
+                from .dual_route_13b import admit
+                admit(args)
+                placement_args=argparse.Namespace(**vars(args));placement_args.ram_mib-=1024
             if has_adapter:
                 placement_args=argparse.Namespace(**vars(args))
                 placement_args.ram_mib-=args.adapter_ram_mib
@@ -380,6 +393,9 @@ class LocalEngine:
                 if getattr(args,"native_cpu_q8",None) is not None:
                     from .native_cpu_q8 import NativeCPUQ8GGUF
                     engine_cls=NativeCPUQ8GGUF
+                if getattr(args,"dual_nvme_pack",None) is not None:
+                    from .dual_route_13b import DualNvmeCuda,NativeDual13B
+                    driver_cls,engine_cls=DualNvmeCuda,NativeDual13B
 
             if has_adapter and args.backend=="bundle-graph":
                 from .resident_adapter_cuda import ResidentAdapterCuda,ResidentAdapterGGUF
@@ -443,6 +459,9 @@ class LocalEngine:
                 else:options["adapter_gpu_budget"]=args.adapter_gpu_mib*MIB
             if getattr(args,"native_cpu_q8",None) is not None:
                 options["native_cpu_runtime"]=args.native_cpu_q8
+            if getattr(args,"dual_nvme_pack",None) is not None:
+                from .dual_route_13b import source_tiers,INDEX_SHA
+                options.update(native_cpu_runtime=args.dual_nvme_cpu_runtime,stripe_dir=args.dual_nvme_pack,stripe_cap=3*2**30,expected_stripe_index_sha=INDEX_SHA,stripe_source_tiers=source_tiers(args.dual_nvme_pack),reserve_prefetch=True)
             self.engine = self.stack.enter_context(engine_cls(args.model, **options))
             if getattr(args,"cpu_q4_block",False):self.engine.cpu_q4_block=True
             if getattr(args,"pinned_io",False) or getattr(args,"prefer_pinned_io",False):
@@ -613,6 +632,7 @@ class LocalEngine:
         if self.args.backend in ("token-graph","bundle-graph"):
             logical_bytes = 0
         return {"tokens": tokens, "model_sha256": self.args.sha256, "mode": "greedy_token_ids", "backend": self.args.backend,
+                "dual_nvme_active":bool(getattr(engine,"stripe_enabled",False)),"dual_nvme_active_payload_bytes":getattr(engine,"stripe_active_payload",0),
                 "prefix_cache_tokens":shared,"prefix_cache_generated_tokens":shared_generated,"prefill_head_skipped_blocks":head_skipped,"prefill_calls":prefill_calls,"prefill_block":block, "logits_sha256": lookup_digest if lookup_receipt is not None else (None if token_only else trace.hexdigest()), "lookup":lookup_receipt, "q8_batch_calls":getattr(engine,"batch_calls",0)-batch_before,"token_only": token_only, "cpu_q4_block_ops":getattr(engine,"cpu_q4_ops",0)-cpu_q4_before, "native_cpu_q8_matrix_calls":getattr(engine,"cpu_matrix_calls",0)-cpu_matrix_before, "native_cpu_q8_batch_rows":getattr(engine,"cpu_batch_row_ops",0)-cpu_batch_before, "native_cpu_q8_residual":bool(getattr(engine,"correct_q8_residual",False)), "setup_s": self.setup_s,
                 "prefill_s": prefill, "decode_s": decode, "generation_s": elapsed,
                 "tokens_per_generation_s": len(tokens)/elapsed if elapsed>0 else None,
@@ -813,7 +833,7 @@ class Handler(BaseHTTPRequestHandler):
                          "gpu_budget_mib": args.gpu_mib, "host_available_mib": host_available,"native_draft_status":runtime.native_draft_status,"native_cpu_q8":getattr(runtime.args,"native_cpu_q8",None) is not None,"native_cpu_q8_residual":bool(getattr(runtime.engine,"correct_q8_residual",False)),
                          "gpu_peak_payload_bytes": runtime.device.peak if runtime.device is not None else None,
                          "deadline_s": args.deadline_s, "setup_s": runtime.setup_s, "chat_template": runtime.chat_template,
-                         "text_enabled": not getattr(args, "lookup", False), "prefix_cache":getattr(args,"prefix_cache",False),"pinned_io":getattr(runtime.engine,"pinned_bytes",0)>0,"pinned_host_bytes":getattr(runtime.engine,"pinned_bytes",0), "placement": runtime.placement})
+                         "dual_nvme_active":bool(getattr(runtime.engine,"stripe_enabled",False)), "text_enabled": not getattr(args, "lookup", False), "prefix_cache":getattr(args,"prefix_cache",False),"pinned_io":getattr(runtime.engine,"pinned_bytes",0)>0,"pinned_host_bytes":getattr(runtime.engine,"pinned_bytes",0), "placement": runtime.placement})
 
     def do_GET(self):
         if self.server.gui:
@@ -953,6 +973,8 @@ def parser():
     p = argparse.ArgumentParser(prog="neuraflux", description="Neuraflux local research engine (GGUF token IDs)")
     subs = p.add_subparsers(dest="cmd", required=True)
     subs.add_parser("gui-launch", help="open the optional desktop launcher (Tk requires a graphical desktop)")
+    prep=subs.add_parser("prepare-dual-13b",help="prepare an optional verified mirror on a distinct Windows physical drive")
+    prep.add_argument("--model",required=True);prep.add_argument("--destination",required=True)
     for cmd in ("inspect", "generate", "serve", "serve-batch"):
         sub = subs.add_parser(cmd)
         sub.add_argument("--model", required=True)
@@ -983,6 +1005,9 @@ def parser():
             sub.add_argument("--cpu-q4-block",action="store_true",help="experimental CPU-only Q4 block dot; changed FP32 reduction order")
             sub.add_argument("--verified-stream-lookup",action="store_true",help="experimental verified history draft with progressive output, EOS and prefix-cache support")
             sub.add_argument("--adaptive-stream-lookup",action="store_true",help="experimental bounded 4/8-position verified draft ladder")
+            sub.add_argument("--dual-nvme-pack",help="optional qualified immutable 13B mirror pack")
+            sub.add_argument("--dual-nvme-index-sha",help="pinned pack index SHA-256")
+            sub.add_argument("--dual-nvme-cpu-runtime",help="pinned local CPU runtime for explicit 13B pack")
             sub.add_argument("--native-cpu-q8",help="qualified Q8 CPU hybrid, pinned local GGML runtime directory")
             sub.add_argument("--q8-batch",action="store_true",help="fused Q8 GPU matvec for two to four positions; explicit GPU scratch")
             sub.add_argument("--borrow-disk",action="store_true",help="two aligned borrowed read buffers; synchronous GPU consumption")
@@ -1012,6 +1037,10 @@ def main(argv=None):
         from .desktop_launcher import main as launch_gui
         return launch_gui()
     try:
+        if args.cmd == "prepare-dual-13b":
+            from .dual_route_13b import prepare_mirror
+            payload=prepare_mirror(args.model,args.destination)
+            print(json.dumps({"status":"verified","mirror_bytes":payload}));return 0
         validate_options(args)
         if args.cmd == "inspect":
             print(json.dumps(inspect_model(args), allow_nan=False))
