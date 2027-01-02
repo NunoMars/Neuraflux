@@ -561,6 +561,7 @@ class LocalEngine:
             shared_generated=max(0,shared-self._prefix_prompt_len)
         self._prefix_session=None;self._prefix_tokens=();self._prefix_pos=0;self._prefix_prompt_len=0
         try:
+            if getattr(self.args,"dual_nvme_pack",None) is not None:engine.request_deadline=deadline
             self.guard(deadline)
             if lookup:
                 from .speculative import generate_greedy,DecisionMemory
@@ -616,6 +617,8 @@ class LocalEngine:
         except BaseException:
             self.failed = True
             raise
+        finally:
+            if getattr(self.args,"dual_nvme_pack",None) is not None:engine.request_deadline=None
         elapsed = time.perf_counter() - start
         if cache_session is not None:
             self._prefix_session=cache_session;self._prefix_prompt_len=len(prompt);self._prefix_pos=engine.pos

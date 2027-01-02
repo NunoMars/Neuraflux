@@ -33,13 +33,43 @@ def physical_disk_numbers(path):
     finally:k.CloseHandle(h)
 
 
-def source_tiers(pack):
+def source_document(pack):
     p=_regular_path(Path(pack)/"index.json")
     with p.open('rb') as f:raw=f.read(256*1024+1)
     if len(raw)>256*1024 or hashlib.sha256(raw).hexdigest()!=INDEX_SHA:raise ValueError("immutable stripe index mismatch")
     idx=json.loads(raw);tiers=idx["tiers"]
     if idx["source_sha256"]!=SHA or tier_digest(tiers)!=OLD_TIER:raise ValueError("stripe source identity")
-    return tiers
+    return idx
+
+
+def source_tiers(pack):return source_document(pack)["tiers"]
+
+
+def verify_cpu_runtime(runtime):
+    from .native_cpu_q8 import PINS
+    runtime=_regular_path(runtime,directory=True)
+    for name,expected in PINS.items():
+        with _regular_path(runtime/name).open("rb") as f:
+            if hashlib.file_digest(f,"sha256").hexdigest()!=expected:raise ValueError("unverified CPU library")
+    return runtime
+
+
+def verify_tail_bytes(file,index):
+    if file.stat().st_size!=index["payload"]:raise ValueError("stripe payload size")
+    with file.open("rb") as src:
+        for r in index["tensors"].values():
+            src.seek(r["offset"]);left=r["tail"];digest=hashlib.sha256()
+            while left:
+                b=src.read(min(left,4*MIB))
+                if not b:raise IOError("short mirror tail")
+                digest.update(b);left-=len(b)
+            padding=align(r["tail"])-r["tail"];pad=src.read(padding)
+            if digest.hexdigest()!=r["sha256"] or len(pad)!=padding or any(pad):raise ValueError("mirror payload verification")
+
+
+def verify_mirror_payload(pack):
+    # Preflight only; the engine independently verifies its opened read-only handle.
+    idx=source_document(pack);verify_tail_bytes(_regular_path(Path(pack)/"tails.bin"),idx)
 
 
 def admit(args):
@@ -52,7 +82,7 @@ def admit(args):
         raise ValueError("13B dual route requires exact retained-prefix and tail head profile")
     if args.dual_nvme_index_sha!=INDEX_SHA or not args.nvrtc_sha256 or not args.nvrtc_builtins_sha256:raise ValueError("explicit verified index and NVRTC pins required")
     pack=_regular_path(args.dual_nvme_pack,directory=True);runtime=_regular_path(args.dual_nvme_cpu_runtime,directory=True)
-    _regular_path(pack/'tails.bin');source_tiers(pack)
+    _regular_path(pack/'tails.bin');source_tiers(pack);verify_cpu_runtime(runtime)
     if shutil.disk_usage(pack).free<15*2**30:raise MemoryError("dual NVMe disk reserve")
     if physical_disk_numbers(args.model)&physical_disk_numbers(pack):raise ValueError("mirror and source must use disjoint physical disks")
     free,name=probe_gpu()

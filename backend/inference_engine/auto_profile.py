@@ -292,23 +292,20 @@ def select_verified_dual_13b(profile,path,digest):
     """
     pack=os.environ.get("NEURAFLUX_DUAL_NVME_PACK")
     if not pack or sys.platform!="win32" or profile.adapter is not None or profile.backend!="hybrid":return profile
-    from .dual_route_13b import SHA,INDEX_SHA,TOTAL,GPU,CONTEXT,PHYSICAL,source_tiers,physical_disk_numbers,_regular_path
+    from .dual_route_13b import SHA,INDEX_SHA,TOTAL,GPU,CONTEXT,PHYSICAL,verify_mirror_payload,verify_cpu_runtime,physical_disk_numbers,_regular_path
     if digest.lower()!=SHA:return profile
     runtime=os.environ.get("NEURAFLUX_DUAL_NVME_CPU_RUNTIME") or installed_native_cpu_runtime()
     try:
         import shutil
-        from .native_cpu_q8 import PINS
         from .gguf import parse
         free,name=probe_gpu()
         if not runtime or not profile.nvrtc_pins or profile.gpu_mib!=GPU or profile.ram_mib<TOTAL or free<3960 or name!="NVIDIA GeForce RTX 2050" or available_ram()<PHYSICAL*MIB:
             raise ValueError("hardware or native runtime not admitted")
         if parse(path)["metadata"]["llama.context_length"]<CONTEXT:raise ValueError("context not admitted")
         pack=_regular_path(pack,directory=True);runtime=_regular_path(runtime,directory=True)
-        _regular_path(pack/"tails.bin");source_tiers(pack)
+        _regular_path(pack/"tails.bin")
         if shutil.disk_usage(pack).free<15*2**30 or physical_disk_numbers(path)&physical_disk_numbers(pack):raise ValueError("independent mirror or disk reserve unavailable")
-        for name,expected in PINS.items():
-            with _regular_path(runtime/name).open("rb") as f:
-                if hashlib.file_digest(f,"sha256").hexdigest()!=expected:raise ValueError("CPU runtime pin mismatch")
+        verify_cpu_runtime(runtime);verify_mirror_payload(pack)
     except (OSError,ValueError,MemoryError,KeyError,OverflowError):
         return replace(profile,note=profile.note+" Optional 13B dual-drive route not admitted; standard profile selected.")
     return replace(profile,context=CONTEXT,ram_mib=TOTAL,gpu_mib=GPU,prefill_block=8,adaptive_stream_lookup=False,

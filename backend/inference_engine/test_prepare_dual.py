@@ -4,7 +4,7 @@ from pathlib import Path
 from unittest.mock import patch
 from types import SimpleNamespace
 from importlib.resources import files
-from .dual_route_13b import copy_verified_tails,INDEX_SHA,SHA
+from .dual_route_13b import copy_verified_tails,verify_tail_bytes,INDEX_SHA,SHA
 from .packed import ALIGN
 
 class PrepareDualTest(unittest.TestCase):
@@ -22,6 +22,10 @@ class PrepareDualTest(unittest.TestCase):
                 self.assertEqual(copy_verified_tails(model,dst,manifest,index,raw,reserve=ALIGN),ALIGN)
                 self.assertEqual((dst/'tails.bin').read_bytes(),data[4:9]+bytes(ALIGN-5));self.assertEqual((dst/'index.json').read_bytes(),raw)
                 self.assertEqual(model.read_bytes(),data)
+                verify_tail_bytes(dst/"tails.bin",index)
+                (dst/"tails.bin").write_bytes(b"X"+data[5:9]+bytes(ALIGN-5))
+                with self.assertRaisesRegex(ValueError,"payload verification"):verify_tail_bytes(dst/"tails.bin",index)
+                (dst/"tails.bin").write_bytes(data[4:9]+bytes(ALIGN-5))
                 with self.assertRaises(ValueError):copy_verified_tails(model,dst,manifest,index,raw,reserve=ALIGN)
                 self.assertEqual((dst/'index.json').read_bytes(),raw)
                 model.write_bytes(b'helloXXXX!');bad=base/'bad'

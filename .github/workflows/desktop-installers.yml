@@ -196,10 +196,11 @@ jobs:
           python3 scripts/packaging/verify_release_assets.py release-assets "0.9.9"
           cd release-assets
           files=(Neuraflux-0.9.9-windows-x64-Setup.exe Neuraflux-0.9.9-linux-x64.tar.gz Neuraflux-0.9.9-ubuntu24.04-amd64.deb)
-          # Never overwrite an existing published or draft release.
-          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "Release already exists; refusing to overwrite it."
-            exit 1
+          # Resume only a draft for this same commit; never overwrite a release.
+          resume=false
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft,tagName,targetCommitish > "$RUNNER_TEMP/existing.json" 2>/dev/null; then
+            python3 -c 'import json,os,sys; d=json.load(open(sys.argv[1])); assert d["isDraft"] and d["tagName"]=="v0.9.9" and d["targetCommitish"]==os.environ["GITHUB_SHA"]' "$RUNNER_TEMP/existing.json"
+            resume=true
           fi
           assets=()
           for file in "${files[@]}"; do assets+=("$file" "$file.sha256"); done
@@ -212,7 +213,9 @@ jobs:
 
           See the README for support and experimental limitations.
           NOTES
-          gh release create "$tag" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft --title "Neuraflux 0.9.9" --notes-file "$RUNNER_TEMP/notes.md"
+          if [ "$resume" = false ]; then
+            gh release create "$tag" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft --title "Neuraflux 0.9.9" --notes-file "$RUNNER_TEMP/notes.md"
+          fi
           gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft,tagName,targetCommitish,assets > "$RUNNER_TEMP/draft.json"
           python3 - "$RUNNER_TEMP/draft.json" "${assets[@]}" <<'PY'
           import json, pathlib, sys

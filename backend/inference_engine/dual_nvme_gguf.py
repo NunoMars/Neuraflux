@@ -1,7 +1,7 @@
 """Bounded exact dual-NVMe GGUF stripe for the pinned 13B route.
 One auxiliary tail file, no altered GGUF, one mirror reader and existing one-ahead schedule.
 """
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from dataclasses import dataclass
 from pathlib import Path
 import hashlib,json,shutil,stat,re,time
@@ -120,10 +120,19 @@ def verify_open_stripe_pack(reader,index,payload):
             raise ValueError('sealed stripe tail SHA')
         if np.any(raw[r['tail']:]):raise ValueError('stripe padding')
 
+
+def wait_weight(future,deadline):
+    """Bound the request wait. A timeout faults the engine; never reuse live buffers."""
+    try:
+        return future.result(timeout=None if deadline is None else max(0,deadline-time.monotonic()))
+    except FutureTimeout as exc:
+        future.cancel()
+        raise RuntimeError("dual-drive weight read exceeded request deadline; restart required") from exc
+
 class DualNvmeGGUF(AlternatingQ8GGUF):
     def __init__(self,*args,stripe_dir,stripe_cap,expected_stripe_index_sha=None,stripe_source_tiers=None,**kwargs):
         if stripe_source_tiers is not None and expected_stripe_index_sha is None:raise ValueError("subset requires authenticated existing pack")
-        self.stripe_enabled=False;self.stripe_index={};self.mirror_reader=None;self.mirror_pool=None;self.stripe_calls=0
+        self.request_deadline=None;self.stripe_enabled=False;self.stripe_index={};self.mirror_reader=None;self.mirror_pool=None;self.stripe_calls=0
         super().__init__(*args,**kwargs)
         try:
             self.stripe_reopened=expected_stripe_index_sha is not None
@@ -152,17 +161,27 @@ class DualNvmeGGUF(AlternatingQ8GGUF):
         self.mirror_reserve=2*align(tail+ALIGN)+4*1024**2
         return super()._plan(ram_budget,gpu_budget,extra_work+self.mirror_reserve)
 
+    def _load_encoded(self,key,*,mapped=False,row=None):
+        if mapped and self.executor is not None:
+            if not self.queue or self.queue[0]!=(key,row):raise RuntimeError("prefetch sequence divergence")
+            ts=time.perf_counter();a=wait_weight(self.future,self.request_deadline);self.prefetch_wait_s+=time.perf_counter()-ts
+            self.queue.pop(0);self.future=None;self._schedule();return a
+        return self._load_raw(key,row,mapped=mapped)
+
     def _load_raw(self,key,row=None,*,mapped=False):
         if not (self.stripe_enabled and self.mirror_pool and mapped and row is None and key in self.stripe_index):
             return super()._load_raw(key,row,mapped=mapped)
+        deadline=self.request_deadline
         r=self.stripe_index[key];meta=self.manifest['tensors'][key]
         f=self.mirror_pool.submit(self.mirror_reader.read_slot,r['offset'],r['tail'],True)
-        a=self.direct_reader.read_slot(meta['offset'],r['cut'],True);b=f.result()
+        a=self.direct_reader.read_slot(meta['offset'],r['cut'],True);b=wait_weight(f,deadline)
         if a.nbytes+b.nbytes!=meta['bytes']:raise RuntimeError('stripe extent mismatch')
         self.stripe_calls+=1
         return SplitWeight((a,b),meta['bytes'])
 
     def close(self):
+        # Do not free shared buffers until outstanding reads actually complete.
+        # The request is already faulted and responds with restart-required.
         super().close()
         if self.mirror_pool:self.mirror_pool.shutdown(wait=True,cancel_futures=True);self.mirror_pool=None
         if self.mirror_reader:self.mirror_reader.close();self.mirror_reader=None
