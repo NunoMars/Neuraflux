@@ -19,7 +19,7 @@ EXPECTED=dict(ram_weights=5044695040,gpu_weights=2481991680,disk_weights=1193833
 
 COMPACT_EXPECTED=dict(ram_weights=3285839872,gpu_weights=2481991680,disk_weights=13697187840,host_working_upper=860672000,gpu_scratch=165488640)
 def profile_total(config):
-    return COMPACT_TOTAL if config.get("policy")=="compact7" else TOTAL
+    return COMPACT_TOTAL if config.get("policy") in ("compact7","compact7_pinned") else TOTAL
 
 def digest(path):
     with _regular_path(path).open('rb') as f:return hashlib.file_digest(f,'sha256').hexdigest()
@@ -29,7 +29,7 @@ def read_config(path,verify=False):
     p=_regular_path(path)
     if p.stat().st_size>8192:raise ValueError('bounded Yi34B profile')
     row=json.loads(p.read_bytes(),object_pairs_hook=_unique_object)
-    if set(row)!={'pack','cpu_dll','draft_model','runtime_dir','policy'} or row['policy'] not in ('wide','wide_fast','compact7'):raise ValueError('Yi34B profile schema or unqualified policy')
+    if set(row)!={'pack','cpu_dll','draft_model','runtime_dir','policy'} or row['policy'] not in ('wide','wide_fast','compact7','compact7_pinned'):raise ValueError('Yi34B profile schema or unqualified policy')
     if any(not isinstance(row[k],str) for k in row):raise ValueError('Yi34B profile path')
     row={**row,'pack':_regular_path(row['pack'],directory=True),'cpu_dll':_regular_path(row['cpu_dll']),'draft_model':_regular_path(row['draft_model']),'runtime_dir':_regular_path(row['runtime_dir'],directory=True)}
     _regular_path(row['pack']/'tails.bin')
@@ -192,15 +192,19 @@ def prepare(runtime,args):
         config=admit(args,verify=True)
         runtime.yi34b_watch=PhysicalWatch();runtime.stack.callback(runtime.yi34b_watch.close)
         runtime.stack.enter_context(pinned_nvrtc(args.nvrtc,(args.nvrtc_sha256,args.nvrtc_builtins_sha256)))
-        compact=config["policy"]=="compact7";total=profile_total(config)
-        driver=ExactReductionCuda if config["policy"] in ("wide_fast","compact7") else DualQ4Cuda
+        compact=config["policy"] in ("compact7","compact7_pinned");pinned=config["policy"]=="compact7_pinned";total=profile_total(config)
+        driver=ExactReductionCuda if config["policy"] in ("wide_fast","compact7","compact7_pinned") else DualQ4Cuda
         g=runtime.device=runtime.stack.enter_context(driver(args.nvrtc,max_bytes=3008*MIB,reserve_bytes=512*MIB))
-        if config["policy"] in ("wide_fast","compact7"):g.fast_reduction=True
+        if config["policy"] in ("wide_fast","compact7","compact7_pinned"):g.fast_reduction=True
         if g.driver_admission()['payload_cap']//MIB<GPU+128:raise MemoryError('Yi34B driver reserve')
         engine_cls=TreeDualQ4GGUF if compact else DualQ4GGUF
+        if pinned:
+            from .pinned_ram_tree import PinnedRamTreeGGUF
+            engine_cls=PinnedRamTreeGGUF
         e=runtime.engine=runtime.stack.enter_context(engine_cls(args.model,stripe_dir=config['pack'],stripe_cap=6*2**30,stripe_sha=INDEX_SHA,native_dll=config['cpu_dll'],native_sha=CPU_SHA,expected_sha=TARGET_SHA,context=CONTEXT,gpu=g,gpu_budget=GPU*MIB,ram_budget=(total-DRAFT)*MIB,stream_gpu=True,direct=True,prefetch=True,reserve_prefetch=True,single_prefill_rows=16))
         actual={k:v for k,v in vars(e.plan).items() if k!='tiers'}
         if actual!=(COMPACT_EXPECTED if compact else EXPECTED) or len(e.stripe_index)!=172:raise ValueError('Yi34B qualified placement differs')
         e.enable_pin(1024*MIB);e.wide_enabled=False;e.cpu_enabled=True;e.stripe_enabled=True
         runtime.placement=actual;runtime.yi34b=DraftSidecar(config);runtime.stack.callback(runtime.yi34b.close);runtime.yi34b.start(args.model)
+        if pinned:e.enable_ram_pin(1536*MIB);e.ram_pin_async=True
         runtime.yi34b_watch.check();runtime.guard()

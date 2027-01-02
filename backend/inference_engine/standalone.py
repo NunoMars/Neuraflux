@@ -574,7 +574,7 @@ class LocalEngine:
         borrowed_before=getattr(reader,"borrowed_bytes",0);copied_before=getattr(reader,"copied_bytes",0)
         lookup=getattr(self.args,"lookup",False)
         tree_sidecar=getattr(self,"compact13",None) or getattr(self,"yi34b",None)
-        compact_tree=getattr(tree_sidecar,"policy",None)=="compact7" and draft_proposer is None
+        compact_tree=getattr(tree_sidecar,"policy",None) in ("compact7","compact7_pinned") and draft_proposer is None
         if getattr(self,"yi34b",None) is not None and draft_proposer is None and not compact_tree:draft_proposer=self.yi34b.proposer(prompt,count,"wide")
         if draft_proposer is not None and (not callable(draft_proposer) or not getattr(self.args,"verified_stream_lookup",False)):
             raise ValueError("private drafter requires verified streaming")
@@ -686,7 +686,7 @@ class LocalEngine:
                 "gpu_h2d_bytes": self.device.h2d-gpu_before if gpu_before is not None else None,
                 "gpu_d2h_bytes": self.device.d2h-gpu_out_before if gpu_out_before is not None else None,
                 "gpu_peak_payload_bytes": self.device.peak if self.device is not None else None,
-                "placement": self.placement, "pinned_host_bytes":getattr(engine,"pinned_bytes",0),
+                "placement": self.placement, "pinned_host_bytes":getattr(engine,"pinned_bytes",0),"pinned_ram_weight_bytes":getattr(engine,"ram_pin_bytes",0),"pinned_ram_async_bytes":getattr(engine,"ram_async_bytes",0),
                 "adapter_manifest_sha256":getattr(self.args,"adapter_sha",None),
                 "adapter_payload_bytes":getattr(engine,"adapter_bytes",0),
                 "adapter_ram_cap_bytes":(getattr(self.args,"adapter_ram_mib",None) or 0)*MIB,
