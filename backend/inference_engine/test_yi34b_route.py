@@ -35,3 +35,9 @@ class Yi34BRouteTests(unittest.TestCase):
         p=AutoProfile(256,8960,2560,'fixture','hybrid',120,'fixture',('a','b'))
         with patch.dict(os.environ,{'NEURAFLUX_YI34B_PROFILE':'fixture.json'}),patch('inference_engine.auto_profile.sys.platform','win32'),patch('inference_engine.yi34b_route.read_config',return_value={'pack':'C:/pack','policy':'compact7'}),patch('inference_engine.yi34b_route.gpu_sample',return_value=(3962,55,0)),patch('inference_engine.auto_profile.available_ram',return_value=(COMPACT_TOTAL+4900)*MIB),patch('inference_engine.yi34b_route.physical_disk_numbers',side_effect=[{1},{0}]):
             q=select_verified_yi34b(p,'E:/model',TARGET_SHA);self.assertEqual(q.ram_mib,COMPACT_TOTAL);self.assertIsNotNone(q.yi34b_config)
+    def test_select_qualified_adapter_and_retain_other_routes(self):
+        from .yi34b_route import COMPACT_TOTAL,TRAINED_ADAPTER_SHA,TRAINED_ADAPTER_MIB
+        from .auto_profile import automatic_retained_prefix
+        p=AutoProfile(256,8960,2560,'fixture','hybrid',120,'fixture',('a','b'),adapter=('fixture',TRAINED_ADAPTER_SHA,8))
+        with patch.dict(os.environ,{'NEURAFLUX_YI34B_PROFILE':'fixture.json'}),patch('inference_engine.auto_profile.sys.platform','win32'),patch('inference_engine.yi34b_route.read_config',return_value={'pack':'C:/pack','policy':'compact7'}),patch('inference_engine.yi34b_route.gpu_sample',return_value=(3962,55,0)),patch('inference_engine.auto_profile.available_ram',return_value=(COMPACT_TOTAL+TRAINED_ADAPTER_MIB+4900)*MIB),patch('inference_engine.yi34b_route.physical_disk_numbers',side_effect=[{1},{0}]):
+            q=select_verified_yi34b(p,'E:/model',TARGET_SHA);self.assertEqual(q.ram_mib,COMPACT_TOTAL+TRAINED_ADAPTER_MIB);self.assertEqual(q.adapter[2],TRAINED_ADAPTER_MIB);self.assertTrue(automatic_retained_prefix(q,TARGET_SHA))

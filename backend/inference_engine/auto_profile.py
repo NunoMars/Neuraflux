@@ -168,7 +168,7 @@ _RETAIN_FOUR = {
 
 def automatic_retained_prefix(profile, digest, *, manual=False):
     """Retain verified generated blocks without increasing the KV allocation."""
-    if profile.adapter is not None:return False
+    if profile.adapter is not None:return bool(not manual and profile.yi34b_config is not None and profile.adapter[1]=='396ed52cf1b8b3af5a061b3f742c5020a6b256ebe802458fcfc4b8667d62d711')
     if profile.backend=="bundle-graph":return bool(not manual and digest.lower() in _RESIDENT_SHA and profile.nvrtc_pins)
     if profile.backend!="hybrid":return False
     if getattr(profile,"yi34b_config",None) is not None:return not manual
@@ -339,16 +339,20 @@ def select_verified_dual_13b(profile,path,digest):
 def select_verified_yi34b(profile,path,digest):
     """Explicit locally provisioned profile; ordinary safe profile on refusal."""
     source=os.environ.get('NEURAFLUX_YI34B_PROFILE')
-    if not source or sys.platform!='win32' or profile.adapter is not None or profile.backend!='hybrid':return profile
-    from .yi34b_route import TARGET_SHA,TOTAL,GPU,CONTEXT,PHYSICAL,read_config,gpu_sample,physical_disk_numbers,profile_total
+    if not source or sys.platform!='win32' or profile.backend!='hybrid':return profile
+    from .yi34b_route import TARGET_SHA,TOTAL,GPU,CONTEXT,PHYSICAL,read_config,gpu_sample,physical_disk_numbers,profile_total,TRAINED_ADAPTER_SHA,TRAINED_ADAPTER_MIB
     if digest.lower()!=TARGET_SHA:return profile
     try:
         config=read_config(source);total=profile_total(config)
+        adapter=profile.adapter
+        if adapter is not None:
+            if adapter[1]!=TRAINED_ADAPTER_SHA or adapter[2]>TRAINED_ADAPTER_MIB or config['policy']!='compact7':return profile
+            adapter=(adapter[0],adapter[1],TRAINED_ADAPTER_MIB);total+=TRAINED_ADAPTER_MIB
         v,t,u=gpu_sample()
         if profile.ram_mib<total or profile.gpu_mib<GPU or not profile.nvrtc_pins or available_ram()<(total+4900)*MIB or v<3960 or t>62 or u>15 or physical_disk_numbers(path)&physical_disk_numbers(config['pack']):raise MemoryError('Yi34B admission')
     except (OSError,ValueError,MemoryError,KeyError,OverflowError,RuntimeError,subprocess.SubprocessError):
         return replace(profile,note=profile.note+' Optional Yi34B accelerator not admitted; standard profile selected.')
-    return replace(profile,context=CONTEXT,ram_mib=total,gpu_mib=GPU,prefill_block=16,adaptive_stream_lookup=True,fused_q8=False,native_cpu_runtime=None,dual_nvme=None,yi34b_config=str(Path(source).resolve()),deadline_s=max(600,profile.deadline_s),note='Experimental exact Yi34B dual-drive acceleration; CPU draft and live memory/thermal guards, local assets only.')
+    return replace(profile,context=CONTEXT,ram_mib=total,gpu_mib=GPU,prefill_block=16,adaptive_stream_lookup=True,fused_q8=False,native_cpu_runtime=None,dual_nvme=None,adapter=adapter,yi34b_config=str(Path(source).resolve()),deadline_s=max(600,profile.deadline_s),note='Experimental exact Yi34B dual-drive acceleration; CPU draft and live memory/thermal guards, local assets only.'+(' Qualified local LoRA overlay.' if adapter else ''))
 
 
 def select_verified_compact13(profile,path,digest):
