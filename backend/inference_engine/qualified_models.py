@@ -5,7 +5,7 @@ No weights are bundled. Downloaded bytes are authenticated before publication.
 """
 from dataclasses import dataclass
 from pathlib import Path
-import hashlib,os,re,shutil,tempfile,threading,urllib.request,urllib.parse
+import hashlib,os,re,shutil,tempfile,threading,urllib.request,urllib.parse,time,errno,ctypes,sys
 
 GIB=2**30
 DISK_RESERVE=15*GIB
@@ -52,7 +52,7 @@ class ModelRedirect(urllib.request.HTTPRedirectHandler):
 
 def _open(url):
     request=urllib.request.Request(_allowed_url(url),headers={'User-Agent':'Neuraflux Qualified Model Gallery','Accept-Encoding':'identity'})
-    return urllib.request.build_opener(urllib.request.ProxyHandler({}),ModelRedirect()).open(request,timeout=30)
+    return urllib.request.build_opener(ModelRedirect()).open(request,timeout=20)
 
 
 def checked_folder(folder):
@@ -83,16 +83,68 @@ def _check_existing(path,model,flag,progress):
     return path
 
 
+
+_LEASE_MAGIC=b"NEURAFLUX_GALLERY_PART_V1\n"
+
+
+def _lock_lease(handle):
+    handle.seek(0)
+    if os.name=="nt":
+        import msvcrt
+        msvcrt.locking(handle.fileno(),msvcrt.LK_NBLCK,1)
+    else:
+        import fcntl
+        fcntl.flock(handle.fileno(),fcntl.LOCK_EX|fcntl.LOCK_NB)
+
+
+def cleanup_stale_transfers(root,*,now=None):
+    """Only app-owned, marked, unlocked and old partials, on explicit download.
+    Never delete a model, unmarked file, verified retained transfer or directory.
+    """
+    root=checked_folder(root);now=time.time() if now is None else now;removed=0
+    with os.scandir(root) as items:
+        for index,item in enumerate(items):
+            if removed>=64 or index>=4096:break
+            if not re.fullmatch(r"\.neuraflux-model-[a-zA-Z0-9_]{8}\.part",item.name) or not item.is_file(follow_symlinks=False):continue
+            part=Path(item.path);lease=part.with_suffix(".lease")
+            try:
+                if part.is_symlink() or lease.is_symlink() or not lease.is_file() or getattr(part.lstat(),'st_file_attributes',0)&0x400 or getattr(lease.lstat(),'st_file_attributes',0)&0x400:continue
+                if now-max(part.stat().st_mtime,lease.stat().st_mtime)<24*3600:continue
+                with lease.open('r+b') as handle:
+                    _lock_lease(handle);handle.seek(0)
+                    if handle.read(len(_LEASE_MAGIC)+1)!=_LEASE_MAGIC:continue
+                    if part.is_symlink() or now-part.stat().st_mtime<24*3600:continue
+                    part.unlink();removed+=1
+                lease.unlink()
+            except OSError:continue # active transfer, race, or inaccessible path
+    return removed
+
+
+def _publish_no_replace(tmp,dest):
+    if os.name=="nt":os.rename(tmp,dest);return
+    if sys.platform.startswith('linux'):
+        lib=ctypes.CDLL(None,use_errno=True);rename=getattr(lib,'renameat2',None)
+        if rename is not None:
+            rename.argtypes=[ctypes.c_int,ctypes.c_char_p,ctypes.c_int,ctypes.c_char_p,ctypes.c_uint];rename.restype=ctypes.c_int
+            if rename(-100,os.fsencode(tmp),-100,os.fsencode(dest),1)==0:return
+            err=ctypes.get_errno()
+            if err not in (errno.ENOSYS,errno.EINVAL,errno.EOPNOTSUPP):raise OSError(err,os.strerror(err),str(dest))
+    os.link(tmp,dest)
+
 def download_qualified(model,folder,*,cancel=None,progress=None,opener=None):
     """Explicit action: never overwrite and never load a partial file."""
     _check_model(model);root=checked_folder(folder);cancel=cancel or threading.Event();progress=progress or (lambda *args:None);opener=opener or _open
     dest=root/model.filename
     _cancel(cancel)
     if dest.exists() or dest.is_symlink():return _check_existing(dest,model,cancel,progress)
+    cleanup_stale_transfers(root)
     if shutil.disk_usage(root).free<model.size+DISK_RESERVE:raise MemoryError(f'Need {model.size/GIB:.2f} GiB plus {DISK_RESERVE/GIB:.0f} GiB free-space reserve')
     fd,tmp=tempfile.mkstemp(prefix='.neuraflux-model-',suffix='.part',dir=root);tmp=Path(tmp)
+    lease=tmp.with_suffix('.lease');handle=None;preserve=False;lease_owned=False
     try:
-        with os.fdopen(fd,'wb') as out,opener(model.url) as reply:
+        handle=lease.open('xb+');lease_owned=True;handle.write(_LEASE_MAGIC);handle.flush();_lock_lease(handle)
+        out=os.fdopen(fd,'wb');fd=None
+        with out,opener(model.url) as reply:
             if hasattr(reply,'geturl'):_allowed_url(reply.geturl())
             if getattr(reply,'status',200)!=200:raise ValueError('Unexpected model response')
             length=reply.headers.get('Content-Length')
@@ -101,7 +153,7 @@ def download_qualified(model,folder,*,cancel=None,progress=None,opener=None):
             while True:
                 _cancel(cancel)
                 if shutil.disk_usage(root).free<DISK_RESERVE+model.size-done:raise MemoryError('Free-space reserve would be violated')
-                b=reply.read(CHUNK)
+                b=getattr(reply,"read1",reply.read)(CHUNK)
                 if not b:break
                 if done+len(b)>model.size:raise ValueError('Model exceeds pinned length')
                 out.write(b);h.update(b);done+=len(b);progress(done,model.size,'Downloading and verifying')
@@ -111,9 +163,19 @@ def download_qualified(model,folder,*,cancel=None,progress=None,opener=None):
         _cancel(cancel)
         # Windows rename refuses an existing destination; POSIX rename can
         # overwrite, so use a same-volume hard link there. Never replace.
-        if os.name=="nt":os.rename(tmp,dest)
-        else:os.link(tmp,dest)
+        try:_publish_no_replace(tmp,dest)
+        except FileExistsError:return _check_existing(dest,model,cancel,progress)
+        except OSError as exc:
+            # Keep authenticated bytes if a filesystem cannot publish atomically.
+            preserve=True;handle.seek(0);handle.truncate();handle.write(b"VERIFIED_GALLERY_TRANSFER\n");handle.flush()
+            raise OSError(f"Verified model retained at {tmp}; choose a filesystem that supports atomic publication") from exc
         return dest
     finally:
-        try:tmp.unlink()
-        except FileNotFoundError:pass
+        if fd is not None:
+            try:os.close(fd)
+            except OSError:pass
+        if handle is not None:handle.close()
+        if not preserve:
+            for path in ((tmp,lease) if lease_owned else (tmp,)):
+                try:path.unlink()
+                except FileNotFoundError:pass

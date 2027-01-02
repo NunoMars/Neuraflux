@@ -673,12 +673,20 @@ class NativeStudio:
         if self.port and self.info:
             try:webbrowser.open_new_tab(f"http://127.0.0.1:{self.port}/gui/")
             except webbrowser.Error:self.notice.set(f"Optional browser: http://127.0.0.1:{self.port}/gui/")
+    def _close_after_gallery(self):
+        if self.gallery_dialog is not None and self.gallery_dialog.busy:
+            self.root.after(150,self._close_after_gallery);return
+        self.close()
     def close(self):
+        if self.gallery_dialog is not None and self.gallery_dialog.busy:
+            if not self.gallery_dialog.closing:self.gallery_dialog.close();self.root.after(150,self._close_after_gallery)
+            else:self.root.after(150,self._close_after_gallery)
+            return
         if (self.proc is not None or self.preparing) and not messagebox.askyesno("Close Neuraflux?","Closing stops the local engine. Saved local history remains available; private turns are not saved."):return
         self.stop();self.dispose()
     def dispose(self):
         if self.catalog_dialog is not None:self.catalog_dialog.close()
-        if self.gallery_dialog is not None:self.gallery_dialog.close()
+        if self.gallery_dialog is not None:self.gallery_dialog.close(force=True)
         self.closed=True
         if self.startup_update_after is not None:
             try:self.root.after_cancel(self.startup_update_after)

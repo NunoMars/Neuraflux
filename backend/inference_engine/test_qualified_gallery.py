@@ -3,7 +3,7 @@ from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch,Mock
-from .qualified_models import QUALIFIED_MODELS,download_qualified,_allowed_url,DISK_RESERVE
+from .qualified_models import QUALIFIED_MODELS,download_qualified,_allowed_url,DISK_RESERVE,cleanup_stale_transfers,_LEASE_MAGIC,_lock_lease
 
 class Reply(io.BytesIO):
     status=200
@@ -25,8 +25,22 @@ class QualifiedDownloadTests(unittest.TestCase):
         dest=self.folder/self.model.filename
         def progress(done,total,label):
             if done==total:dest.write_bytes(b"other file")
-        with self.assertRaises(FileExistsError):download_qualified(self.model,self.folder,progress=progress,opener=lambda _:Reply(self.raw))
+        with self.assertRaises(ValueError):download_qualified(self.model,self.folder,progress=progress,opener=lambda _:Reply(self.raw))
         self.assertEqual(dest.read_bytes(),b"other file");self.assertEqual(list(self.folder.iterdir()),[dest])
+    def test_concurrent_verified_destination_reused(self):
+        dest=self.folder/self.model.filename
+        def progress(done,total,label):
+            if done==total:dest.write_bytes(self.raw)
+        self.assertEqual(download_qualified(self.model,self.folder,progress=progress,opener=lambda _:Reply(self.raw)),dest)
+        self.assertEqual(list(self.folder.iterdir()),[dest]);self.assertEqual(dest.read_bytes(),self.raw)
+    def test_cleanup_only_stale_unlocked_marked_partials(self):
+        stale=self.folder/'.neuraflux-model-abcdefgh.part';lease=stale.with_suffix('.lease')
+        stale.write_bytes(b'old');lease.write_bytes(_LEASE_MAGIC);old=time.time()-90000;os.utime(stale,(old,old));os.utime(lease,(old,old))
+        unknown=self.folder/'.neuraflux-model-ijklmnop.part';unknown.write_bytes(b'user');os.utime(unknown,(old,old))
+        active=self.folder/'.neuraflux-model-qrstuvwx.part';active.write_bytes(b'partial');active_lease=active.with_suffix('.lease');active_lease.write_bytes(_LEASE_MAGIC);os.utime(active,(old,old));os.utime(active_lease,(old,old))
+        with active_lease.open('r+b') as handle:
+            _lock_lease(handle);self.assertEqual(cleanup_stale_transfers(self.folder),1);self.assertTrue(active.exists())
+        self.assertFalse(stale.exists());self.assertFalse(lease.exists());self.assertEqual(unknown.read_bytes(),b'user')
     def test_bad_reply_no_publication(self):
         for data,length in ((b'X'*len(self.raw),None),(self.raw[:-1],len(self.raw)),(self.raw+b'X',len(self.raw)),(self.raw,len(self.raw)+1)):
             with self.assertRaises(ValueError):download_qualified(self.model,self.folder,opener=lambda _:Reply(data,length))
@@ -52,13 +66,28 @@ class GalleryWidgetTests(unittest.TestCase):
             from .native_studio import NativeStudio
             root=tk.Tk();root.withdraw()
         except Exception as exc:self.skipTest(str(exc))
-        with tempfile.TemporaryDirectory() as d,patch.dict(os.environ,{'NEURAFLUX_NO_HISTORY':'1','LOCALAPPDATA':d}),patch('tkinter.filedialog.askdirectory',return_value=d),patch('tkinter.messagebox.askyesno',return_value=True),patch('inference_engine.auto_profile.probe_gpu',return_value=(0,'CPU fixture')):
+        with tempfile.TemporaryDirectory() as d,patch.dict(os.environ,{'NEURAFLUX_NO_HISTORY':'1','LOCALAPPDATA':d}),patch('tkinter.filedialog.askdirectory',return_value=d),patch('tkinter.messagebox.askyesno',side_effect=[False,True]) as consent,patch('inference_engine.auto_profile.probe_gpu',return_value=(0,'CPU fixture')):
             ui=NativeStudio(root)
             try:
                 ui.qualified_button.invoke();dialog=ui.gallery_dialog;self.assertIsNotNone(dialog);self.assertEqual(len(dialog.tree.get_children()),5)
                 self.assertEqual(str(dialog.download_button['state']),'disabled');dialog.tree.selection_set('0');dialog.selection();self.assertEqual(str(dialog.download_button['state']),'normal');m=QUALIFIED_MODELS[0]
                 with patch('inference_engine.qualified_gallery.download_qualified',return_value=Path(d)/m.filename) as download,patch.object(ui,'prepare_load') as prepare:
-                    download.assert_not_called();dialog.download_button.invoke();end=time.monotonic()+8
+                    download.assert_not_called();dialog.download_button.invoke();consent.assert_called_once();download.assert_not_called();dialog.download_button.invoke();self.assertEqual(consent.call_count,2);end=time.monotonic()+8
                     while ui.gallery_dialog is not None and time.monotonic()<end:root.update();time.sleep(.02)
                     self.assertIsNone(ui.gallery_dialog);download.assert_called_once();prepare.assert_called_once();self.assertEqual(ui.sha.get(),m.sha256);self.assertEqual(ui.model.get(),str(Path(d)/m.filename));self.assertFalse(ui.manual.get())
+            finally:ui.dispose()
+
+    def test_real_loader_refuses_tampered_expected_sha(self):
+        try:
+            import tkinter as tk
+            from .native_studio import NativeStudio
+            from .test_standalone import make_gguf
+            root=tk.Tk();root.withdraw()
+        except Exception as exc:self.skipTest(str(exc))
+        with tempfile.TemporaryDirectory() as d,patch.dict(os.environ,{'NEURAFLUX_NO_HISTORY':'1','LOCALAPPDATA':d}),patch('inference_engine.auto_profile.probe_gpu',return_value=(0,'CPU fixture')),patch('inference_engine.auto_profile.installed_nvrtc',return_value=''):
+            path=Path(d)/'fixture.gguf';make_gguf(path);ui=NativeStudio(root)
+            try:
+                ui._load_verified_model_file(str(path),'0'*64);end=time.monotonic()+8
+                while ui.preparing and time.monotonic()<end:root.update();time.sleep(.02)
+                self.assertFalse(ui.preparing);self.assertIsNone(ui.proc);self.assertIsNone(ui.info);self.assertIn('checksum',ui.notice.get().lower())
             finally:ui.dispose()
