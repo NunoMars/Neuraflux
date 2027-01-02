@@ -12,10 +12,10 @@ OLD_TIER="baa280f8a4b46748de700065b8f802cb23a57843b0d665dfb9c714a167ccb27e"
 TIER="4b08fa12f94448d5bf128382a864ce59c27a9de11bba6472bd967e8b997e1005"
 TOTAL=7680;PAYLOAD=6656;PHYSICAL=12800;GPU=2560;CONTEXT=512
 EXPECTED=dict(ram_weights=5334077440,disk_weights=6010634240,gpu_weights=2485862400,host_working_upper=1618132992,gpu_scratch=174263296,batch_scratch_bytes=733184)
-EXPANDED_TOTAL=9216;EXPANDED_PAYLOAD=8192;EXPANDED_PHYSICAL=14116
+EXPANDED_TOTAL=8960;EXPANDED_PAYLOAD=7936;EXPANDED_PHYSICAL=13860
 PROFILES={
  TOTAL:dict(payload=PAYLOAD,physical=PHYSICAL,tier=TIER,expected=EXPECTED,graphs=107,weight_bytes=5158338560,stripes=54,active_payload=2030469120),
- EXPANDED_TOTAL:dict(payload=EXPANDED_PAYLOAD,physical=EXPANDED_PHYSICAL,tier="00966475156037dd1a776623780b2c627ed572aad3f36ca3ae9cf2e117e812af",expected=dict(ram_weights=6963466240,disk_weights=4381245440,gpu_weights=2485862400,host_working_upper=1618132992,gpu_scratch=174263296,batch_scratch_bytes=733184),graphs=140,weight_bytes=6787727360,stripes=39,active_payload=1466449920),
+ EXPANDED_TOTAL:dict(payload=EXPANDED_PAYLOAD,physical=EXPANDED_PHYSICAL,tier="fdfeb8739ef85a9a6c10914e0c0e04998e69ca0c8f9c6640c46e197d0dfc8d6b",expected=dict(ram_weights=6682152960,disk_weights=4662558720,gpu_weights=2485862400,host_working_upper=1618132992,gpu_scratch=174263296,batch_scratch_bytes=733184),graphs=135,weight_bytes=6506414080,stripes=42,active_payload=1579253760),
 }
 
 def choose_dual_total(profile_cap,samples):

@@ -292,7 +292,7 @@ def select_verified_dual_13b(profile,path,digest):
     """
     pack=os.environ.get("NEURAFLUX_DUAL_NVME_PACK")
     if not pack or sys.platform!="win32" or profile.adapter is not None or profile.backend!="hybrid":return profile
-    from .dual_route_13b import SHA,INDEX_SHA,TOTAL,GPU,CONTEXT,PHYSICAL,choose_dual_total,verify_mirror_payload,verify_cpu_runtime,physical_disk_numbers,_regular_path
+    from .dual_route_13b import SHA,INDEX_SHA,TOTAL,GPU,CONTEXT,PHYSICAL,EXPANDED_TOTAL,choose_dual_total,verify_mirror_payload,verify_cpu_runtime,physical_disk_numbers,_regular_path
     if digest.lower()!=SHA:return profile
     runtime=os.environ.get("NEURAFLUX_DUAL_NVME_CPU_RUNTIME") or installed_native_cpu_runtime()
     try:
@@ -310,7 +310,7 @@ def select_verified_dual_13b(profile,path,digest):
         samples=[]
         for i in range(6):
             samples.append(available_ram())
-            if i<5 and profile.ram_mib>=9216:time.sleep(.2)
+            if i<5 and profile.ram_mib>=EXPANDED_TOTAL:time.sleep(.2)
         total=choose_dual_total(profile.ram_mib,samples)
     except (OSError,ValueError,MemoryError,KeyError,OverflowError):
         return replace(profile,note=profile.note+" Optional 13B dual-drive route not admitted; standard profile selected.")
