@@ -118,7 +118,8 @@ class NativeStudio:
         ttk.Label(self.model_gate,textvariable=self.model_gate_text,style="Panel.TLabel",font=("TkDefaultFont",12,"bold"),wraplength=550).grid(row=0,column=0,sticky="w")
         self.gate_button=ttk.Button(self.model_gate,text="Choose model",style="Primary.TButton",command=self._model_gate_action);self.gate_button.grid(row=0,column=1,sticky="e",padx=(8,0))
         self.gate_adapter=ttk.Button(self.model_gate,text="Fine-tuned model",command=self.choose_adapter);self.gate_adapter.grid(row=1,column=1,sticky="e",padx=(8,0),pady=(4,0))
-        self.library_button=ttk.Button(self.model_gate,text="Model library",command=self.open_model_library);self.library_button.grid(row=1,column=0,sticky="w",pady=(4,0));self.catalog_dialog=None
+        self.library_button=ttk.Button(self.model_gate,text="Model library",command=self.open_model_library);self.library_button.grid(row=1,column=0,sticky="w",pady=(4,0));self.catalog_dialog=None;self.gallery_dialog=None
+        self.qualified_button=ttk.Button(self.model_gate,text="Qualified models",command=self.open_qualified_gallery);self.qualified_button.grid(row=2,column=0,sticky="w",pady=(4,0))
         telemetry=ttk.Frame(workspace);self.telemetry=telemetry;telemetry.grid(row=1,column=0,sticky="ew",pady=(0,4));telemetry.grid_remove()
         self.model_panel.grid_remove()
         for idx,(key,title) in enumerate((("rate","Tokens / s"),("count","Output tokens"),("elapsed","Seconds"),("ram","Free RAM MiB"),("gpu","GPU peak MiB"))):
@@ -167,6 +168,15 @@ class NativeStudio:
         if self.busy or self.preparing or self.proc is not None:return
         if self.model.get()!=f and self.model.get():self.sha.set("")
         self.adapter_manifest=None;self.model.set(f);self.model_title.set(Path(f).name);self.prepare_load()
+    def _load_verified_model_file(self,f,expected_sha):
+        if self.busy or self.preparing or self.loading or self.proc is not None:return
+        if not re.fullmatch(r"[0-9a-f]{64}",expected_sha):raise ValueError("Invalid verified model identity")
+        self.adapter_manifest=None;self.manual.set(False);self.model.set(f);self.sha.set(expected_sha);self.model_title.set(Path(f).name);self.prepare_load()
+    def open_qualified_gallery(self):
+        if self.busy or self.preparing or self.loading or self.proc is not None:return
+        if self.gallery_dialog is not None:self.gallery_dialog.window.lift();return
+        from .qualified_gallery import QualifiedGallery
+        self.gallery_dialog=QualifiedGallery(self)
     def open_model_library(self):
         if self.busy or self.preparing or self.loading or self.proc is not None:return
         if self.catalog_dialog is not None:self.catalog_dialog.window.lift();return
@@ -193,6 +203,7 @@ class NativeStudio:
         self.prompt.configure(state="normal" if ready and not self.busy and self.local_agent_window is None else "disabled")
         self.gate_adapter.configure(state="disabled" if (self.preparing or self.loading or self.proc is not None) else "normal")
         self.library_button.configure(state="disabled" if (self.busy or self.preparing or self.loading or self.proc is not None) else "normal")
+        self.qualified_button.configure(state="disabled" if (self.busy or self.preparing or self.loading or self.proc is not None) else "normal")
         if self.preparing or self.loading:
             self.model_gate_text.set("Preparing your local model — please wait")
             self.gate_button.configure(text="Loading model…",state="disabled")
@@ -667,6 +678,7 @@ class NativeStudio:
         self.stop();self.dispose()
     def dispose(self):
         if self.catalog_dialog is not None:self.catalog_dialog.close()
+        if self.gallery_dialog is not None:self.gallery_dialog.close()
         self.closed=True
         if self.startup_update_after is not None:
             try:self.root.after_cancel(self.startup_update_after)
