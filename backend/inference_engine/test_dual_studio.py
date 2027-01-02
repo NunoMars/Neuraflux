@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 from .auto_profile import AutoProfile,select_verified_dual_13b,retry_auto_profile
 from .desktop_launcher import launch_command
-from .dual_route_13b import SHA,INDEX_SHA,TOTAL,GPU,PHYSICAL,CONTEXT,MIB,EXPANDED_TOTAL,EXPANDED_PHYSICAL,choose_dual_total
+from .dual_route_13b import SHA,INDEX_SHA,TOTAL,GPU,PHYSICAL,CONTEXT,MIB,EXPANDED_TOTAL,EXPANDED_PHYSICAL,LOW_TOTAL,LOW_PHYSICAL,choose_dual_total
 
 @unittest.skipUnless(sys.platform=="win32","Windows dual-drive route")
 class DualStudioTest(unittest.TestCase):
@@ -29,7 +29,7 @@ class DualStudioTest(unittest.TestCase):
                     expanded=select_verified_dual_13b(replace(p,ram_mib=EXPANDED_TOTAL),path,SHA)
                     self.assertEqual(expanded.ram_mib,EXPANDED_TOTAL)
                 with patch("inference_engine.auto_profile.available_ram",return_value=(EXPANDED_PHYSICAL-1)*MIB),patch("time.sleep"):
-                    self.assertEqual(select_verified_dual_13b(replace(p,ram_mib=EXPANDED_TOTAL),path,SHA).ram_mib,TOTAL)
+                    self.assertEqual(select_verified_dual_13b(replace(p,ram_mib=EXPANDED_TOTAL),path,SHA).ram_mib,LOW_TOTAL)
                 self.assertIs(select_verified_dual_13b(p,path,"0"*64),p)
                 for invalid in (replace(p,ram_mib=TOTAL-1),replace(p,gpu_mib=0),replace(p,nvrtc_pins=None)):
                     self.assertIsNone(select_verified_dual_13b(invalid,path,SHA).dual_nvme)
@@ -41,8 +41,9 @@ class DualStudioTest(unittest.TestCase):
     def test_elastic_total_never_uses_one_high_sample(self):
         high=EXPANDED_PHYSICAL*MIB
         self.assertEqual(choose_dual_total(EXPANDED_TOTAL,[high]*6),EXPANDED_TOTAL)
-        self.assertEqual(choose_dual_total(EXPANDED_TOTAL,[high]*5+[high-1]),TOTAL)
-        self.assertEqual(choose_dual_total(EXPANDED_TOTAL-1,[high]*6),TOTAL)
+        self.assertEqual(choose_dual_total(EXPANDED_TOTAL,[high]*5+[high-1]),LOW_TOTAL)
+        self.assertEqual(choose_dual_total(EXPANDED_TOTAL-1,[high]*6),LOW_TOTAL)
+        self.assertEqual(choose_dual_total(LOW_TOTAL,[(LOW_PHYSICAL-1)*MIB]*6),TOTAL)
         with self.assertRaises(MemoryError):choose_dual_total(EXPANDED_TOTAL,[(PHYSICAL-1)*MIB]*6)
         with self.assertRaises(ValueError):choose_dual_total(EXPANDED_TOTAL,[high]*5)
 

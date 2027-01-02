@@ -13,8 +13,10 @@ TIER="4b08fa12f94448d5bf128382a864ce59c27a9de11bba6472bd967e8b997e1005"
 TOTAL=7680;PAYLOAD=6656;PHYSICAL=12800;GPU=2560;CONTEXT=512
 EXPECTED=dict(ram_weights=5334077440,disk_weights=6010634240,gpu_weights=2485862400,host_working_upper=1618132992,gpu_scratch=174263296,batch_scratch_bytes=733184)
 EXPANDED_TOTAL=8960;EXPANDED_PAYLOAD=7936;EXPANDED_PHYSICAL=13860
+LOW_TOTAL=8448;LOW_PAYLOAD=7424;LOW_PHYSICAL=13348
 PROFILES={
  TOTAL:dict(payload=PAYLOAD,physical=PHYSICAL,tier=TIER,expected=EXPECTED,graphs=107,weight_bytes=5158338560,stripes=54,active_payload=2030469120),
+ LOW_TOTAL:dict(payload=LOW_PAYLOAD,physical=LOW_PHYSICAL,tier="d9d8f3e3a30f6d4a99926028f9afb0bce0ab8c4f114ed5b6d60125c35df6d023",expected=dict(ram_weights=6166487040,disk_weights=5178224640,gpu_weights=2485862400,host_working_upper=1618132992,gpu_scratch=174263296,batch_scratch_bytes=733184),graphs=125,weight_bytes=5991137280,stripes=47,active_payload=1767260160),
  EXPANDED_TOTAL:dict(payload=EXPANDED_PAYLOAD,physical=EXPANDED_PHYSICAL,tier="fdfeb8739ef85a9a6c10914e0c0e04998e69ca0c8f9c6640c46e197d0dfc8d6b",expected=dict(ram_weights=6682152960,disk_weights=4662558720,gpu_weights=2485862400,host_working_upper=1618132992,gpu_scratch=174263296,batch_scratch_bytes=733184),graphs=135,weight_bytes=6506414080,stripes=42,active_payload=1579253760),
 }
 
