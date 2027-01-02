@@ -358,7 +358,16 @@ def select_verified_compact13(profile,path,digest):
     if digest.lower()!=TARGET_SHA:return profile
     try:
         config=read_config(source);v,t,u=gpu_sample()
-        if profile.ram_mib<TOTAL or profile.gpu_mib<GPU or not profile.nvrtc_pins or available_ram()<PHYSICAL*MIB or v<3960 or t>62 or u>15 or physical_disk_numbers(path)&physical_disk_numbers(config['pack']):raise MemoryError('13B compact admission')
+        ram_free=available_ram()//MIB
+        reasons=[]
+        if profile.ram_mib<TOTAL:reasons.append(f'automatic host cap {profile.ram_mib} < {TOTAL} MiB')
+        if profile.gpu_mib<GPU or not profile.nvrtc_pins:reasons.append('GPU payload or SDK pin unavailable')
+        if ram_free<PHYSICAL:reasons.append(f'physical RAM {ram_free} < {PHYSICAL} MiB')
+        if v<3960:reasons.append(f'free VRAM {v:.0f} < 3960 MiB')
+        if t>62:reasons.append(f'GPU {t:.1f} > 62 C before loading')
+        if u>15:reasons.append(f'GPU utilization {u:.0f} > 15%')
+        if reasons:return replace(profile,note=profile.note+' Optional 13B compact accelerator not admitted: '+', '.join(reasons)+'. Standard profile selected.')
+        if physical_disk_numbers(path)&physical_disk_numbers(config['pack']):raise ValueError('13B compact independent drive required')
     except (OSError,ValueError,MemoryError,KeyError,OverflowError,RuntimeError,subprocess.SubprocessError):
         return replace(profile,note=profile.note+' Optional 13B compact accelerator not admitted; standard profile selected.')
     return replace(profile,context=CONTEXT,ram_mib=TOTAL,gpu_mib=GPU,prefill_block=8,adaptive_stream_lookup=True,fused_q8=False,native_cpu_runtime=None,dual_nvme=None,compact13_config=str(Path(source).resolve()),deadline_s=max(600,profile.deadline_s),note='Experimental exact OpenLLaMA 13B dual-drive compact acceleration; CPU draft and live memory/thermal guards, local assets only.')
