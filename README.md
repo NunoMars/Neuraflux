@@ -45,6 +45,10 @@ On the pinned Mistral 7B Q8 GGUF artifact and RTX 2050, a CPU/RAM/GPU route corr
 
 The pinned OpenLLaMA 13B Q8 base model now supports an optional verified mirror on a separate physical disk, with 512-token context and retained conversation prefixes. On the tested RTX 2050 (4 GiB), a real Native Studio second exchange reused 136 of 180 prompt tokens: first streamed token 69.44 → 18.21 s (3.81×), six-token response 81.61 → 30.42 s (2.68×), 60.7% fewer logical weight reads. All six output IDs and the full logits hash matched exactly. The steady decode rate remains approximately 0.41 token/s; this is not a general speed comparison or a native chat-template quality claim. The default route is unchanged elsewhere. See the [qualification and optional mirror setup](docs/DUAL_13B_20270102.md).
 
+### Qualified model gallery (0.9.10)
+
+Browse five tested GGUF artifacts with clear model capabilities, technical evidence, limits, licence and download size. Select **Qualified models** in the Studio, choose a local destination, and explicitly confirm **Download and load**. The app verifies the exact immutable Hugging Face file SHA-256, preserves free disk space and never overwrites an existing file. The installer does not bundle model weights. Existing local GGUF library remains available. [Details](docs/QUALIFIED_MODEL_GALLERY_20270102.md).
+
 ## Install the desktop app
 
 - **Windows x64:** download the small `Setup.exe` and its SHA-256 from the release, then double-click to install for your user. Setup downloads pinned Python, Tk and NumPy directly from their official sources (about 51 MB once); no administrator or separate Python installation required. After setup inference is local. The installer is unsigned.

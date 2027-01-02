@@ -19,6 +19,7 @@ class ModelCatalogDialog:
         self.tree.grid(row=0,column=0,sticky='nsew');scroll=ttk.Scrollbar(table,orient='vertical',command=self.tree.yview);scroll.grid(row=0,column=1,sticky='ns');self.tree.configure(yscrollcommand=scroll.set)
         self.tree.bind('<<TreeviewSelect>>',lambda _:self.selection());self.tree.bind('<Double-1>',lambda _:self.load_selected())
         self.detail=tk.StringVar(self.window,value='Estimates are not guarantees; actual load checks file integrity and free memory.');ttk.Label(panel,textvariable=self.detail,wraplength=790).grid(row=3,column=0,columnspan=2,sticky='ew',pady=8)
+        ttk.Button(panel,text='Qualified model downloads',command=studio.open_qualified_gallery).grid(row=5,column=0,sticky='w',pady=(6,0))
         self.load=ttk.Button(panel,text='Load selected model',command=self.load_selected,state='disabled');self.load.grid(row=4,column=0,sticky='e');ttk.Button(panel,text='Close',command=self.close).grid(row=4,column=1,sticky='e',padx=(6,0))
         self.poll_id=self.window.after(80,self.poll)
     def choose_folder(self):
