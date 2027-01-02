@@ -355,10 +355,14 @@ class LocalEngine:
         self.chat_template = None
         self._prefix_session=None;self._prefix_tokens=();self._prefix_pos=0;self._prefix_prompt_len=0
         started = time.monotonic()
-        self.min_host_available = available_ram()
-        if self.min_host_available < (args.ram_mib + args.reserve_ram_mib)*MIB + HOST_MARGIN:
-            raise MemoryError("host budget plus physical reserve not available")
+        admission_stack=ExitStack()
         try:
+            if getattr(args,"dual_nvme_pack",None) is not None:
+                from .dual_route_13b import dual_host_load_reservation
+                admission_stack.enter_context(dual_host_load_reservation())
+            self.min_host_available = available_ram()
+            if self.min_host_available < (args.ram_mib + args.reserve_ram_mib)*MIB + HOST_MARGIN:
+                raise MemoryError("host budget plus physical reserve not available")
             bound_header(args.model)
             placement_args=args
             has_adapter=getattr(args,"adapter_dir",None) is not None
@@ -499,6 +503,8 @@ class LocalEngine:
         except BaseException:
             self.stack.close()
             raise
+        finally:
+            admission_stack.close()
         self.setup_s = time.monotonic() - started
 
     def guard(self, deadline=None):

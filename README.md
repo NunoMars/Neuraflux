@@ -49,6 +49,10 @@ The pinned OpenLLaMA 13B Q8 base model now supports an optional verified mirror 
 
 Browse five tested GGUF artifacts with clear model capabilities, technical evidence, limits, licence and download size. Select **Qualified models** in the Studio, choose a local destination, and explicitly confirm **Download and load**. The app verifies the exact immutable Hugging Face file SHA-256, preserves free disk space and never overwrites an existing file. The installer does not bundle model weights. Existing local GGUF library remains available. [Details](docs/QUALIFIED_MODEL_GALLERY_20270102.md).
 
+### Adaptive RAM for the verified Windows 13B dual-drive route (0.9.11)
+
+When the pinned OpenLLaMA 13B Q8 model, separate local mirror, verified CPU library and appropriate GPU are available, Studio now automatically selects a qualified host budget of 7680, 8448 or 8960 MiB, including the 1024 MiB graph reserve. It selects a smaller profile when physical memory is insufficient and does not change model weights or relax the runtime memory limits. The existing model gallery and standard routes are unchanged. In a bounded Python 3.15.3 run the 8960 MiB route improved decode throughput 17.1% and whole-generation throughput 10.8%, with 22.4% fewer logical weight reads and all eight generated token IDs matching; maximum absolute logit difference 0.000219. The 8448 MiB route gave a smaller gain and was verified in the actual automatic Studio flow, including exact retained/cold conversation streaming. These are measurements on our 4 GiB RTX 2050, not universal speed guarantees. See [the qualification report](docs/ELASTIC_13B_20270102.md).
+
 ## Install the desktop app
 
 - **Windows x64:** download the small `Setup.exe` and its SHA-256 from the release, then double-click to install for your user. Setup downloads pinned Python, Tk and NumPy directly from their official sources (about 51 MB once); no administrator or separate Python installation required. After setup inference is local. The installer is unsigned.
