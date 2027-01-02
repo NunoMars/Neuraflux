@@ -570,6 +570,7 @@ class LocalEngine:
         gpu_out_before = self.device.d2h if self.device is not None else None
         batch_before=getattr(engine,"batch_calls",0);cpu_q4_before=getattr(engine,"cpu_q4_ops",0)
         cpu_matrix_before=getattr(engine,"cpu_matrix_calls",0);cpu_batch_before=getattr(engine,"cpu_batch_row_ops",0)
+        ram_async_before=getattr(engine,"ram_async_bytes",0)
         reader=getattr(engine,"direct_reader",None)
         borrowed_before=getattr(reader,"borrowed_bytes",0);copied_before=getattr(reader,"copied_bytes",0)
         lookup=getattr(self.args,"lookup",False)
@@ -686,7 +687,7 @@ class LocalEngine:
                 "gpu_h2d_bytes": self.device.h2d-gpu_before if gpu_before is not None else None,
                 "gpu_d2h_bytes": self.device.d2h-gpu_out_before if gpu_out_before is not None else None,
                 "gpu_peak_payload_bytes": self.device.peak if self.device is not None else None,
-                "placement": self.placement, "pinned_host_bytes":getattr(engine,"pinned_bytes",0),"pinned_ram_weight_bytes":getattr(engine,"ram_pin_bytes",0),"pinned_ram_async_bytes":getattr(engine,"ram_async_bytes",0),
+                "placement": self.placement, "pinned_host_bytes":getattr(engine,"pinned_bytes",0),"pinned_ram_weight_bytes":getattr(engine,"ram_pin_bytes",0),"pinned_ram_async_bytes":getattr(engine,"ram_async_bytes",0)-ram_async_before,
                 "adapter_manifest_sha256":getattr(self.args,"adapter_sha",None),
                 "adapter_payload_bytes":getattr(engine,"adapter_bytes",0),
                 "adapter_ram_cap_bytes":(getattr(self.args,"adapter_ram_mib",None) or 0)*MIB,
@@ -1015,6 +1016,8 @@ def parser():
     subs.add_parser("gui-launch", help="open the optional desktop launcher (Tk requires a graphical desktop)")
     prep=subs.add_parser("prepare-dual-13b",help="prepare an optional verified mirror on a distinct Windows physical drive")
     prep.add_argument("--model",required=True);prep.add_argument("--destination",required=True)
+    prep=subs.add_parser("prepare-dual-34b",help="prepare the optional verified Yi34B mirror on a distinct Windows physical drive")
+    prep.add_argument("--model",required=True);prep.add_argument("--destination",required=True)
     for cmd in ("inspect", "generate", "serve", "serve-batch"):
         sub = subs.add_parser(cmd)
         sub.add_argument("--model", required=True)
@@ -1079,8 +1082,9 @@ def main(argv=None):
         from .desktop_launcher import main as launch_gui
         return launch_gui()
     try:
-        if args.cmd == "prepare-dual-13b":
-            from .dual_route_13b import prepare_mirror
+        if args.cmd in ("prepare-dual-13b","prepare-dual-34b"):
+            if args.cmd=="prepare-dual-34b":from .yi34b_route import prepare_mirror
+            else:from .dual_route_13b import prepare_mirror
             payload=prepare_mirror(args.model,args.destination)
             print(json.dumps({"status":"verified","mirror_bytes":payload}));return 0
         validate_options(args)

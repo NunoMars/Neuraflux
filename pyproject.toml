@@ -29,4 +29,4 @@ where = ["backend"]
 include = ["inference_engine*"]
 
 [tool.setuptools.package-data]
-inference_engine = ["gui/*.html", "gui/*.js", "gui/*.css", "gui/*.png", "gui/*.svg", "gui/*.ico", "dual_13b_index.json", "yi34b_draft_runtime_pins.json"]
+inference_engine = ["gui/*.html", "gui/*.js", "gui/*.css", "gui/*.png", "gui/*.svg", "gui/*.ico", "dual_13b_index.json", "yi34b_draft_runtime_pins.json", "yi34b_index.json"]

@@ -18,6 +18,23 @@ EXPECTED=dict(ram_weights=5044695040,gpu_weights=2481991680,disk_weights=1193833
 
 
 COMPACT_EXPECTED=dict(ram_weights=3285839872,gpu_weights=2481991680,disk_weights=13697187840,host_working_upper=860672000,gpu_scratch=165488640)
+
+def prepare_mirror(model,destination):
+    """Explicit local copy of authenticated Q4 tails, never writes the model."""
+    from .gguf_direct import describe
+    from .dual_q4_nvme import q4_selection
+    from .dual_route_13b import copy_verified_tails
+    if sys.platform!='win32':raise ValueError('qualified Yi34B dual-drive route is Windows-only')
+    source=_regular_path(model);target=Path(destination).absolute();parent=_regular_path(target.parent,directory=True)
+    if target.exists() or target.is_symlink() or physical_disk_numbers(source)&physical_disk_numbers(parent):raise ValueError('Select a new folder on a distinct physical disk')
+    raw=files(__package__).joinpath('yi34b_index.json').read_bytes()
+    if hashlib.sha256(raw).hexdigest()!=INDEX_SHA:raise ValueError('bundled Yi34B mirror identity')
+    index=json.loads(raw,object_pairs_hook=_unique_object)
+    if index['source_sha256']!=TARGET_SHA or index['payload']>6*2**30:raise ValueError('Yi34B mirror source or cap')
+    if shutil.disk_usage(parent).free<15*2**30+index['payload']+len(raw):raise MemoryError('Mirror preparation requires 15 GiB free after the copy')
+    _,manifest=describe(source,TARGET_SHA,CONTEXT)
+    return copy_verified_tails(source,target,manifest,index,raw,selection=q4_selection,cap=6*2**30)
+
 def profile_total(config):
     return COMPACT_TOTAL if config.get("policy") in ("compact7","compact7_pinned") else TOTAL
 
