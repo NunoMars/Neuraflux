@@ -564,7 +564,8 @@ class LocalEngine:
         reader=getattr(engine,"direct_reader",None)
         borrowed_before=getattr(reader,"borrowed_bytes",0);copied_before=getattr(reader,"copied_bytes",0)
         lookup=getattr(self.args,"lookup",False)
-        if getattr(self,"yi34b",None) is not None and draft_proposer is None:draft_proposer=self.yi34b.proposer(prompt,count,"wide")
+        compact_tree=getattr(getattr(self,"yi34b",None),"policy",None)=="compact7" and draft_proposer is None
+        if getattr(self,"yi34b",None) is not None and draft_proposer is None and not compact_tree:draft_proposer=self.yi34b.proposer(prompt,count,"wide")
         if draft_proposer is not None and (not callable(draft_proposer) or not getattr(self.args,"verified_stream_lookup",False)):
             raise ValueError("private drafter requires verified streaming")
         if lookup and (stop_token is not None or on_token is not None):raise ValueError("lookup currently supports non-streamed token IDs only")
@@ -612,7 +613,11 @@ class LocalEngine:
                 if getattr(self.args,"verified_stream_lookup",False):
                     from .speculative import decode_verified_stream,history_draft
                     extra_lookup=dict(max_verification_width=16,retry_budget=2,retry_cooldown=2,initial_verification_width=16) if getattr(self,"yi34b",None) is not None else {}
-                    v=decode_verified_stream(engine,logits,prompt,count,stop_token=stop_token,on_token=on_token,check=lambda:self.guard(deadline),adaptive_width=getattr(self.args,"adaptive_stream_lookup",False),proposer=draft_proposer or history_draft,max_consecutive_misses=3 if draft_proposer is not None and self.native_draft is None else 1,**extra_lookup)
+                    if compact_tree:
+                        from .tree_stream import decode_compact_tree
+                        v=decode_compact_tree(engine,logits,prompt,count,fetch=self.yi34b.tree_fetch(prompt,count),stop_token=stop_token,on_token=on_token,check=lambda:self.guard(deadline))
+                    else:
+                        v=decode_verified_stream(engine,logits,prompt,count,stop_token=stop_token,on_token=on_token,check=lambda:self.guard(deadline),adaptive_width=getattr(self.args,"adaptive_stream_lookup",False),proposer=draft_proposer or history_draft,max_consecutive_misses=3 if draft_proposer is not None and self.native_draft is None else 1,**extra_lookup)
                     tokens=v["tokens"];lookup_digest=v["logits_sha256"]
                     lookup_receipt={k:v[k] for k in ("target_calls","verification_calls","extra_accepted","proposed_total","largest_width")}
                 else:

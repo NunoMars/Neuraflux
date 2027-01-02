@@ -30,3 +30,8 @@ class Yi34BRouteTests(unittest.TestCase):
         finally:
             job.close()
             if p.poll() is None:p.terminate();p.wait(timeout=5)
+    def test_select_compact_budget(self):
+        from .yi34b_route import COMPACT_TOTAL
+        p=AutoProfile(256,8960,2560,'fixture','hybrid',120,'fixture',('a','b'))
+        with patch.dict(os.environ,{'NEURAFLUX_YI34B_PROFILE':'fixture.json'}),patch('inference_engine.auto_profile.sys.platform','win32'),patch('inference_engine.yi34b_route.read_config',return_value={'pack':'C:/pack','policy':'compact7'}),patch('inference_engine.yi34b_route.gpu_sample',return_value=(3962,55,0)),patch('inference_engine.auto_profile.available_ram',return_value=(COMPACT_TOTAL+4900)*MIB),patch('inference_engine.yi34b_route.physical_disk_numbers',side_effect=[{1},{0}]):
+            q=select_verified_yi34b(p,'E:/model',TARGET_SHA);self.assertEqual(q.ram_mib,COMPACT_TOTAL);self.assertIsNotNone(q.yi34b_config)

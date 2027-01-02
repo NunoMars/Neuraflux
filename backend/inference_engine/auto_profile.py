@@ -339,12 +339,12 @@ def select_verified_yi34b(profile,path,digest):
     """Explicit locally provisioned profile; ordinary safe profile on refusal."""
     source=os.environ.get('NEURAFLUX_YI34B_PROFILE')
     if not source or sys.platform!='win32' or profile.adapter is not None or profile.backend!='hybrid':return profile
-    from .yi34b_route import TARGET_SHA,TOTAL,GPU,CONTEXT,PHYSICAL,read_config,gpu_sample,physical_disk_numbers
+    from .yi34b_route import TARGET_SHA,TOTAL,GPU,CONTEXT,PHYSICAL,read_config,gpu_sample,physical_disk_numbers,profile_total
     if digest.lower()!=TARGET_SHA:return profile
     try:
-        config=read_config(source)
+        config=read_config(source);total=profile_total(config)
         v,t,u=gpu_sample()
-        if profile.ram_mib<TOTAL or profile.gpu_mib<GPU or not profile.nvrtc_pins or available_ram()<PHYSICAL*MIB or v<3960 or t>62 or u>15 or physical_disk_numbers(path)&physical_disk_numbers(config['pack']):raise MemoryError('Yi34B admission')
+        if profile.ram_mib<total or profile.gpu_mib<GPU or not profile.nvrtc_pins or available_ram()<(total+4900)*MIB or v<3960 or t>62 or u>15 or physical_disk_numbers(path)&physical_disk_numbers(config['pack']):raise MemoryError('Yi34B admission')
     except (OSError,ValueError,MemoryError,KeyError,OverflowError,RuntimeError,subprocess.SubprocessError):
         return replace(profile,note=profile.note+' Optional Yi34B accelerator not admitted; standard profile selected.')
-    return replace(profile,context=CONTEXT,ram_mib=TOTAL,gpu_mib=GPU,prefill_block=16,adaptive_stream_lookup=True,fused_q8=False,native_cpu_runtime=None,dual_nvme=None,yi34b_config=str(Path(source).resolve()),deadline_s=max(600,profile.deadline_s),note='Experimental exact Yi34B dual-drive acceleration; CPU draft and live memory/thermal guards, local assets only.')
+    return replace(profile,context=CONTEXT,ram_mib=total,gpu_mib=GPU,prefill_block=16,adaptive_stream_lookup=True,fused_q8=False,native_cpu_runtime=None,dual_nvme=None,yi34b_config=str(Path(source).resolve()),deadline_s=max(600,profile.deadline_s),note='Experimental exact Yi34B dual-drive acceleration; CPU draft and live memory/thermal guards, local assets only.')

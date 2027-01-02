@@ -13,9 +13,13 @@ TARGET_SHA='604ed72026eb835e2c7d5ceb22fb5c0c7a2f14b33a5e3235717507847265a4dd'
 DRAFT_SHA='e0671cd5607f38d8e6354a2d194e88ca98886a77c617b532367162d6efb25c8e'
 INDEX_SHA='575828c2ca264af72a36f79152ddce340d3b238e50ec12a10d6d9b6d880ac702'
 CPU_SHA='1104a0810fb2ee25f09d72840e2fed0170dceee7e30f83669355b790fb9fc1d1'
-TOTAL=8832;DRAFT=3008;GPU=2528;CONTEXT=256;PHYSICAL=TOTAL+4900
+TOTAL=8832;COMPACT_TOTAL=7168;DRAFT=3008;GPU=2528;CONTEXT=256;PHYSICAL=TOTAL+4900
 EXPECTED=dict(ram_weights=5044695040,gpu_weights=2481991680,disk_weights=11938332672,host_working_upper=860672000,gpu_scratch=165488640)
 
+
+COMPACT_EXPECTED=dict(ram_weights=3285839872,gpu_weights=2481991680,disk_weights=13697187840,host_working_upper=860672000,gpu_scratch=165488640)
+def profile_total(config):
+    return COMPACT_TOTAL if config.get("policy")=="compact7" else TOTAL
 
 def digest(path):
     with _regular_path(path).open('rb') as f:return hashlib.file_digest(f,'sha256').hexdigest()
@@ -25,7 +29,7 @@ def read_config(path,verify=False):
     p=_regular_path(path)
     if p.stat().st_size>8192:raise ValueError('bounded Yi34B profile')
     row=json.loads(p.read_bytes(),object_pairs_hook=_unique_object)
-    if set(row)!={'pack','cpu_dll','draft_model','runtime_dir','policy'} or row['policy'] not in ('wide','wide_fast'):raise ValueError('Yi34B profile schema or unqualified policy')
+    if set(row)!={'pack','cpu_dll','draft_model','runtime_dir','policy'} or row['policy'] not in ('wide','wide_fast','compact7'):raise ValueError('Yi34B profile schema or unqualified policy')
     if any(not isinstance(row[k],str) for k in row):raise ValueError('Yi34B profile path')
     row={**row,'pack':_regular_path(row['pack'],directory=True),'cpu_dll':_regular_path(row['cpu_dll']),'draft_model':_regular_path(row['draft_model']),'runtime_dir':_regular_path(row['runtime_dir'],directory=True)}
     _regular_path(row['pack']/'tails.bin')
@@ -52,19 +56,21 @@ def gpu_sample():
 
 def admit(args,verify=False):
     from .standalone import available_ram
-    if sys.platform!='win32' or args.cmd!='serve' or args.sha256!=TARGET_SHA or args.context!=CONTEXT or args.ram_mib!=TOTAL or args.gpu_mib!=GPU or args.backend!='hybrid' or args.prefill_block!=16 or not all((args.stream_gpu,args.direct,args.prefetch,args.batch_prefill,args.tail_prefill_head,args.verified_stream_lookup,args.adaptive_stream_lookup,args.prefix_cache,args.retain_generated_prefix,args.nvrtc_sha256,args.nvrtc_builtins_sha256)):
+    if sys.platform!='win32' or args.cmd!='serve' or args.sha256!=TARGET_SHA or args.context!=CONTEXT or args.ram_mib not in (TOTAL,COMPACT_TOTAL) or args.gpu_mib!=GPU or args.backend!='hybrid' or args.prefill_block!=16 or not all((args.stream_gpu,args.direct,args.prefetch,args.batch_prefill,args.tail_prefill_head,args.verified_stream_lookup,args.adaptive_stream_lookup,args.prefix_cache,args.retain_generated_prefix,args.nvrtc_sha256,args.nvrtc_builtins_sha256)):
         raise ValueError('Yi34B route identity and qualified layout required')
     if any(getattr(args,x,None) for x in ('dual_nvme_pack','native_cpu_q8','native_draft_model','adapter_dir','q8_batch','pinned_io','prefer_pinned_io','borrow_disk','lookup','cpu_q4_block','token_only')):raise ValueError('Yi34B route excludes other experimental backends')
     config=read_config(args.yi34b_config,verify=verify)
+    total=profile_total(config)
+    if args.ram_mib!=total:raise ValueError("Yi34B profile budget mismatch")
     if physical_disk_numbers(args.model)&physical_disk_numbers(config['pack']):raise ValueError('Yi34B requires two independent disks')
     if verify:
         for i in range(6):
             free,temp,util=gpu_sample()
-            if free<3960 or temp>62 or util>15 or available_ram()<PHYSICAL*MIB:raise MemoryError('Yi34B physical admission')
+            if free<3960 or temp>62 or util>15 or available_ram()<(total+4900)*MIB:raise MemoryError('Yi34B physical admission')
             if i<5:time.sleep(1)
     else:
         free,temp,util=gpu_sample()
-        if free<3960 or temp>62 or util>15 or available_ram()<PHYSICAL*MIB:raise MemoryError('Yi34B physical admission')
+        if free<3960 or temp>62 or util>15 or available_ram()<(total+4900)*MIB:raise MemoryError('Yi34B physical admission')
     return config
 
 
@@ -126,6 +132,17 @@ class DraftSidecar:
         try:
             c.request('GET' if body is None else 'POST',path,body=json.dumps(body) if body is not None else None,headers={'Authorization':'Bearer '+self.key,'Content-Type':'application/json'});r=c.getresponse();return r.status,json.loads(r.read(2*1024*1024))
         finally:c.close()
+    def tree_fetch(self,prompt,count):
+        def fetch(hist,n,probs):
+            from .standalone import model_identity
+            if self.proc is None or self.proc.poll() is not None or model_identity(self.model)!=self.identity:raise RuntimeError("Yi34B draft unavailable or changed")
+            if hist[:len(prompt)]!=prompt:raise ValueError("Yi34B draft prefix")
+            n=min(n,max(0,count-(len(hist)-len(prompt))))
+            if not n:return {"tokens":[],"completion_probabilities":[]}
+            status,z=self.call('/completion',dict(prompt=hist,n_predict=n,temperature=0,stream=False,return_tokens=True,cache_prompt=True,id_slot=0,n_probs=probs,post_sampling_probs=False))
+            if status!=200:raise RuntimeError("Yi34B tree draft contract")
+            return z
+        return fetch
     def proposer(self,prompt,count,policy):
         def fetch(hist,n):
             from .standalone import model_identity
@@ -167,17 +184,20 @@ def prepare(runtime,args):
     from .nvrtc_pins import pinned_nvrtc
     from .dual_q4_nvme import DualQ4GGUF,DualQ4Cuda
     from .exact_reduction_cuda import ExactReductionCuda
+    from .tree_verification import TreeDualQ4GGUF
     with dual_host_load_reservation():
         config=admit(args,verify=True)
         runtime.yi34b_watch=PhysicalWatch();runtime.stack.callback(runtime.yi34b_watch.close)
         runtime.stack.enter_context(pinned_nvrtc(args.nvrtc,(args.nvrtc_sha256,args.nvrtc_builtins_sha256)))
-        driver=ExactReductionCuda if config["policy"]=="wide_fast" else DualQ4Cuda
+        compact=config["policy"]=="compact7";total=profile_total(config)
+        driver=ExactReductionCuda if config["policy"] in ("wide_fast","compact7") else DualQ4Cuda
         g=runtime.device=runtime.stack.enter_context(driver(args.nvrtc,max_bytes=3008*MIB,reserve_bytes=512*MIB))
-        if config["policy"]=="wide_fast":g.fast_reduction=True
+        if config["policy"] in ("wide_fast","compact7"):g.fast_reduction=True
         if g.driver_admission()['payload_cap']//MIB<GPU+128:raise MemoryError('Yi34B driver reserve')
-        e=runtime.engine=runtime.stack.enter_context(DualQ4GGUF(args.model,stripe_dir=config['pack'],stripe_cap=6*2**30,stripe_sha=INDEX_SHA,native_dll=config['cpu_dll'],native_sha=CPU_SHA,expected_sha=TARGET_SHA,context=CONTEXT,gpu=g,gpu_budget=GPU*MIB,ram_budget=(TOTAL-DRAFT)*MIB,stream_gpu=True,direct=True,prefetch=True,reserve_prefetch=True,single_prefill_rows=16))
+        engine_cls=TreeDualQ4GGUF if compact else DualQ4GGUF
+        e=runtime.engine=runtime.stack.enter_context(engine_cls(args.model,stripe_dir=config['pack'],stripe_cap=6*2**30,stripe_sha=INDEX_SHA,native_dll=config['cpu_dll'],native_sha=CPU_SHA,expected_sha=TARGET_SHA,context=CONTEXT,gpu=g,gpu_budget=GPU*MIB,ram_budget=(total-DRAFT)*MIB,stream_gpu=True,direct=True,prefetch=True,reserve_prefetch=True,single_prefill_rows=16))
         actual={k:v for k,v in vars(e.plan).items() if k!='tiers'}
-        if actual!=EXPECTED or len(e.stripe_index)!=172:raise ValueError('Yi34B qualified placement differs')
+        if actual!=(COMPACT_EXPECTED if compact else EXPECTED) or len(e.stripe_index)!=172:raise ValueError('Yi34B qualified placement differs')
         e.enable_pin(1024*MIB);e.wide_enabled=False;e.cpu_enabled=True;e.stripe_enabled=True
         runtime.placement=actual;runtime.yi34b=DraftSidecar(config);runtime.stack.callback(runtime.yi34b.close);runtime.yi34b.start(args.model)
         runtime.yi34b_watch.check();runtime.guard()

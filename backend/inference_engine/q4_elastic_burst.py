@@ -4,7 +4,6 @@ from .q4_burst_cuda import Q4BurstCuda,SOURCE as S4
 from .q4_burst8_cuda import Q4Burst8Cuda,SOURCE as S8
 from .cuda import Cuda,KERNEL,P
 from .quant_cuda import QKERNEL
-from .q4_burst_gguf import Q4BurstGGUF
 from .elastic_async_decode import AsyncElasticGGUF
 from .gguf import parse
 from .gguf_direct import describe_header

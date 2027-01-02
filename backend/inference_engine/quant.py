@@ -308,7 +308,7 @@ class QuantEngine(Engine):
     def batch_project(self,keys,x):
         return tuple(self.batch_mv(key,x) for key in keys)
 
-    def _batch_logits(self,tokens,positions,caches,*,observe_hidden=None,prefill_head="all"):
+    def _batch_logits(self,tokens,positions,caches,*,observe_hidden=None,prefill_head="all",tree=None):
         """Shared calculation; each row reads exclusively its assigned causal KV."""
         c=self.cfg;n=len(tokens)
         v=np.array([self.weight("embed")[t].copy() for t in tokens],dtype=np.float32)
@@ -321,16 +321,27 @@ class QuantEngine(Engine):
             k=k0.reshape(n,c.kv_heads,c.head_dim)
             val=val0.reshape(n,c.kv_heads,c.head_dim)
             attended=np.empty_like(q)
+            if tree is not None:
+                ancestors,node_kv,layer_scratch,base=tree
+                layer_scratch[:,:base]=self.kv[:,i,:base]
             for j in range(n):
-                p=positions[j];kv=caches[j]
+                p=positions[j]
                 q[j]=self.rope(q[j],p)
                 k[j]=self.rope(k[j],p)
-                kv[0,i,p]=k[j];kv[1,i,p]=val[j]
+                if tree is None:
+                    kv=caches[j]
+                    kv[0,i,p]=k[j];kv[1,i,p]=val[j]
+                    keys=kv[0,i,:p+1];values=kv[1,i,:p+1]
+                else:
+                    node_kv[0,i,j]=k[j];node_kv[1,i,j]=val[j]
+                    for slot,node in enumerate(ancestors[j],start=base):
+                        layer_scratch[:,slot]=node_kv[:,i,node]
+                    keys=layer_scratch[0,:p+1];values=layer_scratch[1,:p+1]
                 for h in range(c.heads):
                     g=h//(c.heads//c.kv_heads)
-                    scores=(kv[0,i,:p+1,g]@q[j,h])*np.float32(c.head_dim**-0.5)
+                    scores=(keys[:,g]@q[j,h])*np.float32(c.head_dim**-0.5)
                     scores=np.exp(scores-scores.max());scores/=scores.sum()
-                    attended[j,h]=scores@kv[1,i,:p+1,g]
+                    attended[j,h]=scores@values[:,g]
             v+=self.batch_mv(b+"o",attended.reshape(n,-1))
             w=self.weight(b+"ffn_norm")
             x=np.array([self.rms(z,w) for z in v])
@@ -367,4 +378,5 @@ class QuantEngine(Engine):
             trace.append(logits.copy());ids.append(int(logits.argmax()))
             if j+1<count:logits=self.step(ids[-1])
         return ids,np.array(trace),time.perf_counter()-start,prefill_s
+
 
