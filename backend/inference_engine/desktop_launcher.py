@@ -23,7 +23,7 @@ def adapter_selection(manifest, base_sha, ram_mib):
     path=Path(manifest)
     if path.name!="manifest.json" or path.is_symlink() or path.stat().st_size>1024*1024:
         raise ValueError("Select an exported Neuraflux adapter manifest.json (max 1 MiB).")
-    raw=path.read_bytes()
+    with path.open("rb") as f:raw=f.read(1024*1024+1)
     if len(raw)>1024*1024:raise ValueError("Adapter manifest too large")
     doc=json.loads(raw)
     if doc.get("base_sha256")!=base_sha or doc.get("layout")!="direct_gguf_rows" or doc.get("schema") not in (1,2):
@@ -57,10 +57,10 @@ def launch_command(model, sha, context, ram, gpu=0, nvrtc="", *, backend="hybrid
         directory,digest,cap=adapter
         flags.extend(["--adapter-dir",directory,"--adapter-sha",digest,"--adapter-ram-mib",str(cap)])
     if yi34b_config is not None:
-        if not desktop_private or backend!="hybrid" or prefill_block!=16 or not (verified_stream_lookup and adaptive_stream_lookup and retain_generated_prefix and pins) or adapter or dual_nvme or native_draft or native_cpu_runtime or fused_q8:raise ValueError("explicit Yi34B Studio route required")
+        if not desktop_private or backend!="hybrid" or prefill_block!=16 or not (verified_stream_lookup and adaptive_stream_lookup and retain_generated_prefix and pins) or (adapter and adapter[2]!=64) or dual_nvme or native_draft or native_cpu_runtime or fused_q8:raise ValueError("explicit Yi34B Studio route required")
         flags.extend(["--yi34b-config",str(yi34b_config),"--tail-prefill-head"])
     if compact13_config is not None:
-        if not desktop_private or backend!="hybrid" or prefill_block!=8 or not (verified_stream_lookup and adaptive_stream_lookup and retain_generated_prefix and pins) or adapter or dual_nvme or native_draft or native_cpu_runtime or fused_q8 or yi34b_config:raise ValueError("explicit compact 13B Studio route required")
+        if not desktop_private or backend!="hybrid" or prefill_block!=8 or not (verified_stream_lookup and adaptive_stream_lookup and retain_generated_prefix and pins) or dual_nvme or native_draft or native_cpu_runtime or fused_q8 or yi34b_config:raise ValueError("explicit compact 13B Studio route required")
         flags.extend(["--compact13-config",str(compact13_config),"--tail-prefill-head"])
     if dual_nvme is not None:
         if not desktop_private or backend!="hybrid" or not fused_q8 or not retain_generated_prefix or not pins or native_cpu_runtime or native_draft or adapter or verified_stream_lookup or adaptive_stream_lookup:

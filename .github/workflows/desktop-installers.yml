@@ -178,7 +178,7 @@ jobs:
         run: |
           set -eu
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
-          if [ "$version" = "0.9.12" ]; then echo "publish=true" >> "$GITHUB_OUTPUT"; else echo "publish=false" >> "$GITHUB_OUTPUT"; fi
+          if [ "$version" = "0.9.13" ]; then echo "publish=true" >> "$GITHUB_OUTPUT"; else echo "publish=false" >> "$GITHUB_OUTPUT"; fi
       - uses: actions/download-artifact@v4
         if: steps.version.outputs.publish == 'true'
         with:
@@ -192,35 +192,35 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          tag=v0.9.12
-          python3 scripts/packaging/verify_release_assets.py release-assets "0.9.12"
+          tag=v0.9.13
+          python3 scripts/packaging/verify_release_assets.py release-assets "0.9.13"
           cd release-assets
-          files=(Neuraflux-0.9.12-windows-x64-Setup.exe Neuraflux-0.9.12-linux-x64.tar.gz Neuraflux-0.9.12-ubuntu24.04-amd64.deb)
+          files=(Neuraflux-0.9.13-windows-x64-Setup.exe Neuraflux-0.9.13-linux-x64.tar.gz Neuraflux-0.9.13-ubuntu24.04-amd64.deb)
           # Resume only a draft for this same commit; never overwrite a release.
           resume=false
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft,tagName,targetCommitish > "$RUNNER_TEMP/existing.json" 2>/dev/null; then
-            python3 -c 'import json,os,sys; d=json.load(open(sys.argv[1])); assert d["isDraft"] and d["tagName"]=="v0.9.12" and d["targetCommitish"]==os.environ["GITHUB_SHA"]' "$RUNNER_TEMP/existing.json"
+            python3 -c 'import json,os,sys; d=json.load(open(sys.argv[1])); assert d["isDraft"] and d["tagName"]=="v0.9.13" and d["targetCommitish"]==os.environ["GITHUB_SHA"]' "$RUNNER_TEMP/existing.json"
             resume=true
           fi
           assets=()
           for file in "${files[@]}"; do assets+=("$file" "$file.sha256"); done
           cat > "$RUNNER_TEMP/notes.md" <<'NOTES'
-          Neuraflux 0.9.12 adds opt-in local compact-tree verification profiles for the exact OpenLLaMA 13B Q8 and Yi 34B Q4 artifacts on the validated Windows RTX 2050 dual-NVMe configuration. A separate local CPU drafter proposes candidates; only the unchanged Neuraflux target engine can emit verified tokens. Ordinary profiles remain available; optional accelerator admission is bound by model, runtime, memory and thermal checks.
+          Neuraflux 0.9.13 extends the optional exact compact-tree profiles to compatible local schema-1 LoRA value-projection adapters on the two qualified target models. Adapter manifests must bind the exact base SHA; rank 1-4, bounded scale, exact tensor geometry and verified payload hashes are required. The base weights are never modified. The additional 64 MiB adapter budget does not reduce the existing host, GPU or thermal reserves. Unsupported adapters fall back to the ordinary conservative path.
 
-          In matched 13B context-512 tests on two fresh prompts, decode improved 2.11x with 32/32 exact token IDs and bit-identical logit hashes. The packaged native Studio automatic profile streamed 32/32 exact tokens at 2.14x indicative cross-run decode, with a retained 40-position conversation yielding 3.41x prefill speedup and exact warm/cold outputs. Earlier 34B compact-tree replays showed +40.3% aggregate decode on 44 exact output IDs. A further pinned-RAM experiment yielded +1.27% aggregate and did not pass the default-promotion threshold; it remains explicit and experimental. These are bounded model/hardware-specific experiments, not general speed or instruction-quality claims. See the compact profile guide for setup, requirements and limitations.
+          On two short held-out prompts per trained target, 13B decoded 0.373 to 0.870 tokens/s (2.33x versus its adapted greedy path, 2.25x versus adapted linear speculation); 34B decoded 0.221 to 0.541 tokens/s (2.45x versus its adapted greedy path). All 24 output token IDs and full-logit hashes matched per target. A shared packaged Studio replay achieved 0.843 and 0.534 tokens/s respectively, and the 13B warm/cold conversation matched six tokens and logits with 3.37x faster prefill. These are bounded model/hardware-specific experimental results, not claims of general coding quality, conversation fluency, or superiority to competing engines.
 
           Windows setup contains the verified optional GGML MIT/LLVM OpenMP CPU libraries and uses pinned Python 3.15.3, NumPy 2.6.0 and Redis. Ubuntu 24.04 x64 portable and Debian packages are also included. No model weights or personal credentials are bundled. Verify the SHA-256 files before installation.
 
           See the README for support and experimental limitations.
           NOTES
           if [ "$resume" = false ]; then
-            gh release create "$tag" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft --title "Neuraflux 0.9.12" --notes-file "$RUNNER_TEMP/notes.md"
+            gh release create "$tag" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft --title "Neuraflux 0.9.13" --notes-file "$RUNNER_TEMP/notes.md"
           fi
           gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft,tagName,targetCommitish,assets > "$RUNNER_TEMP/draft.json"
           python3 - "$RUNNER_TEMP/draft.json" "${assets[@]}" <<'PY'
           import json, pathlib, sys
           data = json.loads(pathlib.Path(sys.argv[1]).read_text())
-          assert data["isDraft"] and data["tagName"] == "v0.9.12"
+          assert data["isDraft"] and data["tagName"] == "v0.9.13"
           assert data["targetCommitish"] == __import__("os").environ["GITHUB_SHA"]
           actual = {a["name"]: a["size"] for a in data["assets"]}
           expected = {p: pathlib.Path(p).stat().st_size for p in sys.argv[2:]}
@@ -231,4 +231,4 @@ jobs:
           gh release download "$tag" --repo "$GITHUB_REPOSITORY" --dir "$RUNNER_TEMP/release-verified"
           for file in "${assets[@]}"; do cmp -- "$file" "$RUNNER_TEMP/release-verified/$file"; done
           gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --latest
-          gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft,tagName,url --jq 'select(.isDraft == false and .tagName == "v0.9.12") | .url'
+          gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft,tagName,url --jq 'select(.isDraft == false and .tagName == "v0.9.13") | .url'

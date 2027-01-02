@@ -298,6 +298,9 @@ class NativeStudio:
                     selection=adapter_selection(manifest,actual,profile.ram_mib)
                     if profile.backend!="hybrid":raise ValueError("Fine-tuned Studio requires the hybrid backend.")
                     profile=replace(profile,adapter=selection,prefill_block=4,adaptive_stream_lookup=False,note=profile.note+" Fine-tuned adapter "+selection[1][:12]+"; verified against base. Conservative four-position prefill for adapters.")
+                    if manual is None:
+                        profile=select_verified_compact13(profile,path,actual)
+                        if profile.compact13_config is None:profile=select_verified_yi34b(profile,path,actual)
                 if manual is None and manifest is None:
                     profile=select_verified_resident(profile,path,actual);profile=select_verified_fused_q8(profile,path,actual);profile=select_candidate_native_cpu_q8(profile,path,actual);profile=select_verified_compact13(profile,path,actual)
                     if profile.compact13_config is None:profile=select_verified_dual_13b(profile,path,actual);profile=select_verified_yi34b(profile,path,actual)

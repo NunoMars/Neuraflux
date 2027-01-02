@@ -13,11 +13,45 @@ TARGET_SHA='604ed72026eb835e2c7d5ceb22fb5c0c7a2f14b33a5e3235717507847265a4dd'
 DRAFT_SHA='e0671cd5607f38d8e6354a2d194e88ca98886a77c617b532367162d6efb25c8e'
 INDEX_SHA='575828c2ca264af72a36f79152ddce340d3b238e50ec12a10d6d9b6d880ac702'
 CPU_SHA='1104a0810fb2ee25f09d72840e2fed0170dceee7e30f83669355b790fb9fc1d1'
+TRAINED_ADAPTER_MIB=64
 TOTAL=8832;COMPACT_TOTAL=7168;DRAFT=3008;GPU=2528;CONTEXT=256;PHYSICAL=TOTAL+4900
 EXPECTED=dict(ram_weights=5044695040,gpu_weights=2481991680,disk_weights=11938332672,host_working_upper=860672000,gpu_scratch=165488640)
 
 
 COMPACT_EXPECTED=dict(ram_weights=3285839872,gpu_weights=2481991680,disk_weights=13697187840,host_working_upper=860672000,gpu_scratch=165488640)
+
+
+def admit_value_lora(root,digest,*,base_sha,layers,input_width,output_width):
+    """Bounded schema-1 value projection LoRA metadata; payload is verified on load.
+
+    This experimental route only admits small value-projection overlays. The
+    CPU grouped-matrix path is excluded and actual tensor shapes/hashes are
+    verified independently by the engine before any generation.
+    """
+    import math,re
+    from .adapter_gguf import _verified_manifest
+    m=_verified_manifest(Path(root)/'manifest.json',digest)
+    if not isinstance(m,dict) or set(m)!={'schema','base_sha256','layout','targets'} or type(m['schema']) is not int or m['schema']!=1 or m['base_sha256']!=base_sha or m['layout']!='direct_gguf_rows':raise ValueError('compact adapter contract')
+    targets=m['targets']
+    if not isinstance(targets,dict) or not 1<=len(targets)<=layers:raise ValueError('compact adapter targets')
+    payload=0
+    for k,row in targets.items():
+        match=re.fullmatch(r'b(0|[1-9][0-9]*)\.v',k)
+        if not match or int(match[1])>=layers or not isinstance(row,dict) or set(row)!={'rank','alpha','A','B'}:raise ValueError('compact adapter target')
+        rank,alpha=row['rank'],row['alpha']
+        if type(rank) is not int or not 1<=rank<=4 or type(alpha) not in (int,float) or not math.isfinite(alpha) or abs(alpha)>32:raise ValueError('compact adapter rank/scale')
+        for name,n in (('A',4*rank*input_width),('B',4*rank*output_width)):
+            spec=row[name]
+            if not isinstance(spec,dict) or set(spec)!={'bytes','sha256'} or type(spec['bytes']) is not int or spec['bytes']!=n or not isinstance(spec['sha256'],str) or not re.fullmatch(r'[0-9a-f]{64}',spec['sha256']):raise ValueError('compact adapter tensor metadata')
+            payload+=n
+    if payload>TRAINED_ADAPTER_MIB*MIB:raise MemoryError('compact adapter budget')
+    return payload
+
+
+def admit_compact_adapter(root,digest):
+    from .q4_exact_hybrid import ExactQ4HybridGGUF
+    if (1024,7168) in ExactQ4HybridGGUF.cpu_shapes:raise ValueError("compact adapter CPU group overlap")
+    return admit_value_lora(root,digest,base_sha=TARGET_SHA,layers=60,input_width=7168,output_width=1024)
 
 def prepare_mirror(model,destination):
     """Explicit local copy of authenticated Q4 tails, never writes the model."""
@@ -73,11 +107,15 @@ def gpu_sample():
 
 def admit(args,verify=False):
     from .standalone import available_ram
-    if sys.platform!='win32' or args.cmd!='serve' or args.sha256!=TARGET_SHA or args.context!=CONTEXT or args.ram_mib not in (TOTAL,COMPACT_TOTAL) or args.gpu_mib!=GPU or args.backend!='hybrid' or args.prefill_block!=16 or not all((args.stream_gpu,args.direct,args.prefetch,args.batch_prefill,args.tail_prefill_head,args.verified_stream_lookup,args.adaptive_stream_lookup,args.prefix_cache,args.retain_generated_prefix,args.nvrtc_sha256,args.nvrtc_builtins_sha256)):
+    adapted=getattr(args,'adapter_dir',None) is not None
+    if sys.platform!='win32' or args.cmd!='serve' or args.sha256!=TARGET_SHA or args.context!=CONTEXT or args.ram_mib not in (TOTAL,COMPACT_TOTAL,COMPACT_TOTAL+TRAINED_ADAPTER_MIB) or args.gpu_mib!=GPU or args.backend!='hybrid' or args.prefill_block!=16 or not all((args.stream_gpu,args.direct,args.prefetch,args.batch_prefill,args.tail_prefill_head,args.verified_stream_lookup,args.adaptive_stream_lookup,args.prefix_cache,args.retain_generated_prefix,args.nvrtc_sha256,args.nvrtc_builtins_sha256)):
         raise ValueError('Yi34B route identity and qualified layout required')
-    if any(getattr(args,x,None) for x in ('dual_nvme_pack','native_cpu_q8','native_draft_model','adapter_dir','q8_batch','pinned_io','prefer_pinned_io','borrow_disk','lookup','cpu_q4_block','token_only')):raise ValueError('Yi34B route excludes other experimental backends')
+    if any(getattr(args,x,None) for x in ('dual_nvme_pack','native_cpu_q8','native_draft_model','q8_batch','pinned_io','prefer_pinned_io','borrow_disk','lookup','cpu_q4_block','token_only')):raise ValueError('Yi34B route excludes other experimental backends')
     config=read_config(args.yi34b_config,verify=verify)
-    total=profile_total(config)
+    if adapted:
+        if config['policy']!='compact7' or args.adapter_ram_mib!=TRAINED_ADAPTER_MIB or args.adapter_gpu_mib is not None:raise ValueError('compact LoRA requires the qualified profile')
+        admit_compact_adapter(args.adapter_dir,args.adapter_sha)
+    total=profile_total(config)+(TRAINED_ADAPTER_MIB if adapted else 0)
     if args.ram_mib!=total:raise ValueError("Yi34B profile budget mismatch")
     if physical_disk_numbers(args.model)&physical_disk_numbers(config['pack']):raise ValueError('Yi34B requires two independent disks')
     if verify:
@@ -209,16 +247,20 @@ def prepare(runtime,args):
         config=admit(args,verify=True)
         runtime.yi34b_watch=PhysicalWatch();runtime.stack.callback(runtime.yi34b_watch.close)
         runtime.stack.enter_context(pinned_nvrtc(args.nvrtc,(args.nvrtc_sha256,args.nvrtc_builtins_sha256)))
-        compact=config["policy"] in ("compact7","compact7_pinned");pinned=config["policy"]=="compact7_pinned";total=profile_total(config)
+        compact=config["policy"] in ("compact7","compact7_pinned");pinned=config["policy"]=="compact7_pinned";adapted=getattr(args,'adapter_dir',None) is not None;total=profile_total(config)+(TRAINED_ADAPTER_MIB if adapted else 0)
         driver=ExactReductionCuda if config["policy"] in ("wide_fast","compact7","compact7_pinned") else DualQ4Cuda
         g=runtime.device=runtime.stack.enter_context(driver(args.nvrtc,max_bytes=3008*MIB,reserve_bytes=512*MIB))
         if config["policy"] in ("wide_fast","compact7","compact7_pinned"):g.fast_reduction=True
         if g.driver_admission()['payload_cap']//MIB<GPU+128:raise MemoryError('Yi34B driver reserve')
         engine_cls=TreeDualQ4GGUF if compact else DualQ4GGUF
+        adapter_args={}
+        if adapted:
+            from .compact_adapter_tree import CompactAdapterTree
+            engine_cls=CompactAdapterTree;adapter_args=dict(adapter_dir=args.adapter_dir,adapter_sha=args.adapter_sha,adapter_ram_budget=TRAINED_ADAPTER_MIB*MIB)
         if pinned:
             from .pinned_ram_tree import PinnedRamTreeGGUF
             engine_cls=PinnedRamTreeGGUF
-        e=runtime.engine=runtime.stack.enter_context(engine_cls(args.model,stripe_dir=config['pack'],stripe_cap=6*2**30,stripe_sha=INDEX_SHA,native_dll=config['cpu_dll'],native_sha=CPU_SHA,expected_sha=TARGET_SHA,context=CONTEXT,gpu=g,gpu_budget=GPU*MIB,ram_budget=(total-DRAFT)*MIB,stream_gpu=True,direct=True,prefetch=True,reserve_prefetch=True,single_prefill_rows=16))
+        e=runtime.engine=runtime.stack.enter_context(engine_cls(args.model,stripe_dir=config['pack'],stripe_cap=6*2**30,stripe_sha=INDEX_SHA,native_dll=config['cpu_dll'],native_sha=CPU_SHA,expected_sha=TARGET_SHA,context=CONTEXT,gpu=g,gpu_budget=GPU*MIB,ram_budget=(total-DRAFT)*MIB,stream_gpu=True,direct=True,prefetch=True,reserve_prefetch=True,single_prefill_rows=16,**adapter_args))
         actual={k:v for k,v in vars(e.plan).items() if k!='tiers'}
         if actual!=(COMPACT_EXPECTED if compact else EXPECTED) or len(e.stripe_index)!=172:raise ValueError('Yi34B qualified placement differs')
         e.enable_pin(1024*MIB);e.wide_enabled=False;e.cpu_enabled=True;e.stripe_enabled=True

@@ -120,6 +120,7 @@ def validate_options(args):
     adapter_gpu=getattr(args,"adapter_gpu_mib",None)
     yi34b=getattr(args,"yi34b_config",None)
     compact13=getattr(args,"compact13_config",None)
+    compact_adapter=bool((yi34b or compact13) and getattr(args,'adapter_dir',None) and getattr(args,'adapter_sha',None) and getattr(args,'adapter_ram_mib',None)==64)
     block=getattr(args,"prefill_block",4)
     if type(block) is not int or block not in ((4,8,16) if yi34b else (4,8)):raise ValueError("prefill block must be 4 or 8; qualified Yi34B supports 16")
     # Narrow admission for the measured OpenLLaMA 13B NVMe candidate only.
@@ -133,7 +134,7 @@ def validate_options(args):
             "retain_generated_prefix","prefix_cache","pinned_io","prefer_pinned_io","native_cpu_q8","native_draft_model")))
     if block==8 and (args.cmd not in ("generate","serve") or args.backend!="hybrid" or not args.batch_prefill or getattr(args,"lookup",False) or (getattr(args,"borrow_disk",False) and not wide_borrowed)):
         raise ValueError("8-row prefill requires single hybrid batch-prefill without legacy lookup or borrowed disk")
-    if getattr(args,"tail_prefill_head",False) and (args.cmd not in ("generate","serve") or args.backend!="hybrid" or not args.batch_prefill or getattr(args,"lookup",False) or (getattr(args,"q8_batch",False) and not dual) or any(v is not None for v in adapter_fields) or adapter_gpu is not None):
+    if getattr(args,"tail_prefill_head",False) and (args.cmd not in ("generate","serve") or args.backend!="hybrid" or not args.batch_prefill or getattr(args,"lookup",False) or (getattr(args,"q8_batch",False) and not dual) or (any(v is not None for v in adapter_fields) and not compact_adapter) or adapter_gpu is not None):
         raise ValueError("tail-only prompt head requires ordinary hybrid batch-prefill without adapters")
     if getattr(args,"pinned_io",False) or getattr(args,"prefer_pinned_io",False):
         if getattr(args,"pinned_io",False) and getattr(args,"prefer_pinned_io",False):raise ValueError("choose one pinned IO policy")
@@ -147,7 +148,7 @@ def validate_options(args):
     if getattr(args,"q8_batch",False):
         if args.backend!="hybrid" or not args.gpu_mib or not args.batch_prefill or any(v is not None for v in adapter_fields):
             raise ValueError("Q8 batch requires hybrid GPU batch-prefill without adapter")
-    if getattr(args,"retain_generated_prefix",False) and (not getattr(args,"prefix_cache",False) or (getattr(args,"q8_batch",False) and (block!=8 or getattr(args,"borrow_disk",False))) or getattr(args,"cpu_q4_block",False) or any(v is not None for v in adapter_fields)):
+    if getattr(args,"retain_generated_prefix",False) and (not getattr(args,"prefix_cache",False) or (getattr(args,"q8_batch",False) and (block!=8 or getattr(args,"borrow_disk",False))) or getattr(args,"cpu_q4_block",False) or (any(v is not None for v in adapter_fields) and not compact_adapter)):
         raise ValueError("retained generated prefix requires ordinary exact hybrid prefix cache without adapters")
     if getattr(args,"prefix_cache",False):
         hybrid_cache = args.backend=="hybrid" and args.batch_prefill and not getattr(args,"lookup",False)
@@ -159,7 +160,7 @@ def validate_options(args):
     if getattr(args,"adaptive_stream_lookup",False) and (not getattr(args,"verified_stream_lookup",False) or block not in ((8,16) if yi34b else (8,))):
         raise ValueError("adaptive stream lookup requires verified lookup and qualified prefill")
     if getattr(args,"verified_stream_lookup",False):
-        if args.cmd not in ("generate","serve") or args.backend!="hybrid" or not args.batch_prefill or getattr(args,"lookup",False) or (getattr(args,"q8_batch",False) and (block!=8 or getattr(args,"borrow_disk",False))) or any(v is not None for v in adapter_fields):
+        if args.cmd not in ("generate","serve") or args.backend!="hybrid" or not args.batch_prefill or getattr(args,"lookup",False) or (getattr(args,"q8_batch",False) and (block!=8 or getattr(args,"borrow_disk",False))) or (any(v is not None for v in adapter_fields) and not compact_adapter):
             raise ValueError("verified stream lookup requires ordinary hybrid batch-prefill without adapter")
     if getattr(args,"lookup",False):
         if args.backend!="hybrid" or not args.batch_prefill or any(v is not None for v in adapter_fields) or getattr(args,"text",None) is not None:
