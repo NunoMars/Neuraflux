@@ -29,6 +29,7 @@ class AutoProfile:
     adaptive_stream_lookup: bool=False
     fused_q8: bool=False
     native_cpu_runtime: str|None=None
+    dual_nvme: tuple|None=None
 
 
 def installed_nvrtc():
@@ -200,7 +201,7 @@ def select_verified_resident(profile, path, digest):
 def retry_auto_profile(profile, error, attempts, *, manual=False):
     """Bounded automatic recovery: lower admitted GPU payload before CPU fallback.
     No reduction of reserves, no retries after readiness, no manual override."""
-    if manual or profile is None or profile.gpu_mib<=0 or type(attempts) is not int or not 0<=attempts<2:
+    if manual or profile is None or profile.dual_nvme is not None or profile.gpu_mib<=0 or type(attempts) is not int or not 0<=attempts<2:
         return None
     if profile.native_cpu_runtime is not None and attempts==0:
         from .native_cpu_low_memory import WEIGHT_MIB
@@ -281,3 +282,32 @@ def select_candidate_native_cpu_q8(profile,path,digest):
     except (MemoryError,OSError,ValueError,KeyError,OverflowError):return profile
     return replace(profile,ram_mib=TOTAL_MIB,fused_q8=True,adaptive_stream_lookup=False,native_cpu_runtime=str(candidate),
                    note="Qualified residual-corrected CPU/GPU Q8 route on this exact model and GPU; no cache or draft, unchanged reserves. Floating-point results may differ.")
+
+
+def select_verified_dual_13b(profile,path,digest):
+    """Explicit locally provisioned mirror, no copying or automatic downloads.
+
+    Call only after hashing, for automatic base-model selections. Missing or
+    refused optional assets leave the original safe profile intact.
+    """
+    pack=os.environ.get("NEURAFLUX_DUAL_NVME_PACK")
+    if not pack or sys.platform!="win32" or profile.adapter is not None or profile.backend!="hybrid":return profile
+    from .dual_route_13b import SHA,INDEX_SHA,TOTAL,GPU,CONTEXT,PHYSICAL,verify_mirror_payload,verify_cpu_runtime,physical_disk_numbers,_regular_path
+    if digest.lower()!=SHA:return profile
+    runtime=os.environ.get("NEURAFLUX_DUAL_NVME_CPU_RUNTIME") or installed_native_cpu_runtime()
+    try:
+        import shutil
+        from .gguf import parse
+        free,name=probe_gpu()
+        if not runtime or not profile.nvrtc_pins or profile.gpu_mib!=GPU or profile.ram_mib<TOTAL or free<3960 or name!="NVIDIA GeForce RTX 2050" or available_ram()<PHYSICAL*MIB:
+            raise ValueError("hardware or native runtime not admitted")
+        if parse(path)["metadata"]["llama.context_length"]<CONTEXT:raise ValueError("context not admitted")
+        pack=_regular_path(pack,directory=True);runtime=_regular_path(runtime,directory=True)
+        _regular_path(pack/"tails.bin")
+        if shutil.disk_usage(pack).free<15*2**30 or physical_disk_numbers(path)&physical_disk_numbers(pack):raise ValueError("independent mirror or disk reserve unavailable")
+        verify_cpu_runtime(runtime);verify_mirror_payload(pack)
+    except (OSError,ValueError,MemoryError,KeyError,OverflowError):
+        return replace(profile,note=profile.note+" Optional 13B dual-drive route not admitted; standard profile selected.")
+    return replace(profile,context=CONTEXT,ram_mib=TOTAL,gpu_mib=GPU,prefill_block=8,adaptive_stream_lookup=False,
+                   fused_q8=True,native_cpu_runtime=None,dual_nvme=(str(pack),INDEX_SHA,str(runtime)),deadline_s=max(150,profile.deadline_s),
+                   note="Verified 13B dual-drive accelerator selected; exact local mirror and CPU library pins; live admission required.")
