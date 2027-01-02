@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 from .auto_profile import AutoProfile,select_verified_dual_13b,retry_auto_profile
 from .desktop_launcher import launch_command
-from .dual_route_13b import SHA,INDEX_SHA,TOTAL,GPU,PHYSICAL,CONTEXT,MIB
+from .dual_route_13b import SHA,INDEX_SHA,TOTAL,GPU,PHYSICAL,CONTEXT,MIB,EXPANDED_TOTAL,EXPANDED_PHYSICAL,choose_dual_total
 
 @unittest.skipUnless(sys.platform=="win32","Windows dual-drive route")
 class DualStudioTest(unittest.TestCase):
@@ -25,6 +25,11 @@ class DualStudioTest(unittest.TestCase):
                 self.assertEqual(q.dual_nvme,(str(root),INDEX_SHA,str(runtime)))
                 self.assertEqual((q.context,q.ram_mib,q.gpu_mib),(CONTEXT,TOTAL,GPU));self.assertTrue(q.fused_q8);self.assertFalse(q.adaptive_stream_lookup)
                 self.assertIsNone(retry_auto_profile(q,"GPU physical reserve",0))
+                with patch("inference_engine.auto_profile.available_ram",return_value=EXPANDED_PHYSICAL*MIB),patch("time.sleep"):
+                    expanded=select_verified_dual_13b(replace(p,ram_mib=EXPANDED_TOTAL),path,SHA)
+                    self.assertEqual(expanded.ram_mib,EXPANDED_TOTAL)
+                with patch("inference_engine.auto_profile.available_ram",return_value=(EXPANDED_PHYSICAL-1)*MIB),patch("time.sleep"):
+                    self.assertEqual(select_verified_dual_13b(replace(p,ram_mib=EXPANDED_TOTAL),path,SHA).ram_mib,TOTAL)
                 self.assertIs(select_verified_dual_13b(p,path,"0"*64),p)
                 for invalid in (replace(p,ram_mib=TOTAL-1),replace(p,gpu_mib=0),replace(p,nvrtc_pins=None)):
                     self.assertIsNone(select_verified_dual_13b(invalid,path,SHA).dual_nvme)
@@ -33,6 +38,14 @@ class DualStudioTest(unittest.TestCase):
                 with patch("inference_engine.dual_route_13b.verify_tail_bytes",side_effect=ValueError("corrupt payload")):self.assertIsNone(select_verified_dual_13b(p,path,SHA).dual_nvme)
                 (runtime/"test.dll").write_bytes(b"tampered");self.assertIsNone(select_verified_dual_13b(p,path,SHA).dual_nvme);(runtime/"test.dll").write_bytes(b"mock")
                 with patch.dict(os.environ,{"NEURAFLUX_DUAL_NVME_PACK":""}):self.assertIs(select_verified_dual_13b(p,path,SHA),p)
+    def test_elastic_total_never_uses_one_high_sample(self):
+        high=EXPANDED_PHYSICAL*MIB
+        self.assertEqual(choose_dual_total(EXPANDED_TOTAL,[high]*6),EXPANDED_TOTAL)
+        self.assertEqual(choose_dual_total(EXPANDED_TOTAL,[high]*5+[high-1]),TOTAL)
+        self.assertEqual(choose_dual_total(EXPANDED_TOTAL-1,[high]*6),TOTAL)
+        with self.assertRaises(MemoryError):choose_dual_total(EXPANDED_TOTAL,[(PHYSICAL-1)*MIB]*6)
+        with self.assertRaises(ValueError):choose_dual_total(EXPANDED_TOTAL,[high]*5)
+
     def test_private_launch_flags(self):
         with tempfile.TemporaryDirectory() as d:
             path=Path(d)/"model.gguf";path.write_bytes(b"mock")

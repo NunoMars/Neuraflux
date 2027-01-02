@@ -12,6 +12,19 @@ OLD_TIER="baa280f8a4b46748de700065b8f802cb23a57843b0d665dfb9c714a167ccb27e"
 TIER="4b08fa12f94448d5bf128382a864ce59c27a9de11bba6472bd967e8b997e1005"
 TOTAL=7680;PAYLOAD=6656;PHYSICAL=12800;GPU=2560;CONTEXT=512
 EXPECTED=dict(ram_weights=5334077440,disk_weights=6010634240,gpu_weights=2485862400,host_working_upper=1618132992,gpu_scratch=174263296,batch_scratch_bytes=733184)
+EXPANDED_TOTAL=9216;EXPANDED_PAYLOAD=8192;EXPANDED_PHYSICAL=14116
+PROFILES={
+ TOTAL:dict(payload=PAYLOAD,physical=PHYSICAL,tier=TIER,expected=EXPECTED,graphs=107,weight_bytes=5158338560,stripes=54,active_payload=2030469120),
+ EXPANDED_TOTAL:dict(payload=EXPANDED_PAYLOAD,physical=EXPANDED_PHYSICAL,tier="00966475156037dd1a776623780b2c627ed572aad3f36ca3ae9cf2e117e812af",expected=dict(ram_weights=6963466240,disk_weights=4381245440,gpu_weights=2485862400,host_working_upper=1618132992,gpu_scratch=174263296,batch_scratch_bytes=733184),graphs=140,weight_bytes=6787727360,stripes=39,active_payload=1466449920),
+}
+
+def choose_dual_total(profile_cap,samples):
+    """Only previously qualified layouts; co-resident graph reserve included."""
+    if type(profile_cap) is not int or len(samples)!=6 or any(type(x) is not int or x<0 for x in samples):raise ValueError("six physical observations required")
+    floor=min(samples)//MIB
+    admitted=[t for t,p in PROFILES.items() if t<=profile_cap and floor>=p['physical']]
+    if not admitted:raise MemoryError("13B physical admission")
+    return max(admitted)
 
 
 def physical_disk_numbers(path):
@@ -74,8 +87,8 @@ def verify_mirror_payload(pack):
 
 def admit(args):
     from .auto_profile import available_ram,probe_gpu
-    if args.cmd not in ("generate","serve") or sys.platform!="win32" or args.sha256!=SHA or args.context!=CONTEXT or args.ram_mib!=TOTAL or args.gpu_mib!=GPU or args.backend!="hybrid" or args.prefill_block!=8 or not all((args.stream_gpu,args.direct,args.prefetch,args.batch_prefill,args.q8_batch)):
-        raise ValueError("explicit 13B dual route requires pinned Q8 artifact, context512, 7680 MiB total host, 2560 GPU, direct/prefetch/stream and width8")
+    if args.cmd not in ("generate","serve") or sys.platform!="win32" or args.sha256!=SHA or args.context!=CONTEXT or args.ram_mib not in PROFILES or args.gpu_mib!=GPU or args.backend!="hybrid" or args.prefill_block!=8 or not all((args.stream_gpu,args.direct,args.prefetch,args.batch_prefill,args.q8_batch)):
+        raise ValueError("explicit 13B dual route requires pinned Q8 artifact, context512, qualified total host budget, 2560 GPU, direct/prefetch/stream and width8")
     if any(getattr(args,n,None) for n in ("native_cpu_q8","native_draft_model","adapter_dir","adapter_sha","adapter_ram_mib","adapter_gpu_mib","borrow_disk","pinned_io","prefer_pinned_io","lookup","cpu_q4_block","verified_stream_lookup","adaptive_stream_lookup","token_only")):
         raise ValueError("13B dual route cannot combine with other experimental routes")
     if not all(getattr(args,name,False) for name in ("prefix_cache","retain_generated_prefix","tail_prefill_head")):
@@ -86,7 +99,7 @@ def admit(args):
     if shutil.disk_usage(pack).free<15*2**30:raise MemoryError("dual NVMe disk reserve")
     if physical_disk_numbers(args.model)&physical_disk_numbers(pack):raise ValueError("mirror and source must use disjoint physical disks")
     free,name=probe_gpu()
-    if free<3960 or name!="NVIDIA GeForce RTX 2050" or available_ram()<PHYSICAL*MIB:raise MemoryError("13B physical admission")
+    if free<3960 or name!="NVIDIA GeForce RTX 2050" or available_ram()<PROFILES[args.ram_mib]["physical"]*MIB:raise MemoryError("13B physical admission")
     args.dual_nvme_pack=pack;args.dual_nvme_cpu_runtime=runtime
 
 
@@ -97,12 +110,15 @@ def placement_extra(manifest,base_work):
 
 class NativeDual13B(NativeCPUQ8GGUF,DualNvmeGGUF):
     def __init__(self,*args,**kwargs):
+        budget=kwargs.get("ram_budget")
+        if type(budget) is not int or budget%MIB or budget//MIB+1024 not in PROFILES:raise ValueError("13B payload budget not qualified")
+        profile=PROFILES[budget//MIB+1024]
         super().__init__(*args,**kwargs)
         try:
             actual={k:v for k,v in vars(self.plan).items() if k!='tiers'};actual['batch_scratch_bytes']=self.batch_scratch_bytes
-            if actual!=EXPECTED or tier_digest(self.plan.tiers)!=TIER:raise ValueError("13B actual placement changed")
-            if len(self.cpu_graphs)!=107 or sum(g.a.nbytes for g in self.cpu_graphs.values())!=5158338560:raise ValueError("13B native graph set changed")
-            if not self.correct_q8_residual or self.stripe_payload!=2368880640 or self.stripe_active_payload!=2030469120 or len(self.stripe_index)!=54 or self.stripe_manifest_sha!=INDEX_SHA:raise ValueError("13B immutable stripe mismatch")
+            if actual!=profile["expected"] or tier_digest(self.plan.tiers)!=profile["tier"]:raise ValueError("13B actual placement changed")
+            if len(self.cpu_graphs)!=profile["graphs"] or sum(g.a.nbytes for g in self.cpu_graphs.values())!=profile["weight_bytes"]:raise ValueError("13B native graph set changed")
+            if not self.correct_q8_residual or self.stripe_payload!=2368880640 or self.stripe_active_payload!=profile["active_payload"] or len(self.stripe_index)!=profile["stripes"] or self.stripe_manifest_sha!=INDEX_SHA:raise ValueError("13B immutable stripe mismatch")
             self.stripe_enabled=True
         except BaseException:self.close();raise
 

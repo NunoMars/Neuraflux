@@ -292,7 +292,7 @@ def select_verified_dual_13b(profile,path,digest):
     """
     pack=os.environ.get("NEURAFLUX_DUAL_NVME_PACK")
     if not pack or sys.platform!="win32" or profile.adapter is not None or profile.backend!="hybrid":return profile
-    from .dual_route_13b import SHA,INDEX_SHA,TOTAL,GPU,CONTEXT,PHYSICAL,verify_mirror_payload,verify_cpu_runtime,physical_disk_numbers,_regular_path
+    from .dual_route_13b import SHA,INDEX_SHA,TOTAL,GPU,CONTEXT,PHYSICAL,choose_dual_total,verify_mirror_payload,verify_cpu_runtime,physical_disk_numbers,_regular_path
     if digest.lower()!=SHA:return profile
     runtime=os.environ.get("NEURAFLUX_DUAL_NVME_CPU_RUNTIME") or installed_native_cpu_runtime()
     try:
@@ -306,8 +306,14 @@ def select_verified_dual_13b(profile,path,digest):
         _regular_path(pack/"tails.bin")
         if shutil.disk_usage(pack).free<15*2**30 or physical_disk_numbers(path)&physical_disk_numbers(pack):raise ValueError("independent mirror or disk reserve unavailable")
         verify_cpu_runtime(runtime);verify_mirror_payload(pack)
+        import time
+        samples=[]
+        for i in range(6):
+            samples.append(available_ram())
+            if i<5 and profile.ram_mib>=9216:time.sleep(.2)
+        total=choose_dual_total(profile.ram_mib,samples)
     except (OSError,ValueError,MemoryError,KeyError,OverflowError):
         return replace(profile,note=profile.note+" Optional 13B dual-drive route not admitted; standard profile selected.")
-    return replace(profile,context=CONTEXT,ram_mib=TOTAL,gpu_mib=GPU,prefill_block=8,adaptive_stream_lookup=False,
+    return replace(profile,context=CONTEXT,ram_mib=total,gpu_mib=GPU,prefill_block=8,adaptive_stream_lookup=False,
                    fused_q8=True,native_cpu_runtime=None,dual_nvme=(str(pack),INDEX_SHA,str(runtime)),deadline_s=max(150,profile.deadline_s),
                    note="Verified 13B dual-drive accelerator selected; exact local mirror and CPU library pins; live admission required.")
