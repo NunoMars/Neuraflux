@@ -29,11 +29,8 @@ def admit_value_lora(root,digest,*,base_sha,layers,input_width,output_width):
     verified independently by the engine before any generation.
     """
     import math,re
-    p=Path(root)/'manifest.json'
-    if p.is_symlink() or p.stat().st_size>1024*1024:raise ValueError('adapter manifest size/path')
-    raw=p.read_bytes()
-    if hashlib.sha256(raw).hexdigest()!=digest:raise ValueError('adapter manifest integrity')
-    m=json.loads(raw,object_pairs_hook=_unique_object)
+    from .adapter_gguf import _verified_manifest
+    m=_verified_manifest(Path(root)/'manifest.json',digest)
     if not isinstance(m,dict) or set(m)!={'schema','base_sha256','layout','targets'} or type(m['schema']) is not int or m['schema']!=1 or m['base_sha256']!=base_sha or m['layout']!='direct_gguf_rows':raise ValueError('compact adapter contract')
     targets=m['targets']
     if not isinstance(targets,dict) or not 1<=len(targets)<=layers:raise ValueError('compact adapter targets')
@@ -52,6 +49,8 @@ def admit_value_lora(root,digest,*,base_sha,layers,input_width,output_width):
 
 
 def admit_compact_adapter(root,digest):
+    from .q4_exact_hybrid import ExactQ4HybridGGUF
+    if (1024,7168) in ExactQ4HybridGGUF.cpu_shapes:raise ValueError("compact adapter CPU group overlap")
     return admit_value_lora(root,digest,base_sha=TARGET_SHA,layers=60,input_width=7168,output_width=1024)
 
 def prepare_mirror(model,destination):

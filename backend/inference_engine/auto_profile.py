@@ -346,8 +346,8 @@ def select_verified_yi34b(profile,path,digest):
         config=read_config(source);total=profile_total(config)
         adapter=profile.adapter
         if adapter is not None:
-            if adapter[2]>TRAINED_ADAPTER_MIB or config['policy']!='compact7':return profile
-            admit_compact_adapter(adapter[0],adapter[1])
+            if config['policy']!='compact7':return profile
+            if admit_compact_adapter(adapter[0],adapter[1])>TRAINED_ADAPTER_MIB*MIB:return profile
             adapter=(adapter[0],adapter[1],TRAINED_ADAPTER_MIB);total+=TRAINED_ADAPTER_MIB
         v,t,u=gpu_sample()
         if profile.ram_mib<total or profile.gpu_mib<GPU or not profile.nvrtc_pins or available_ram()<(total+4900)*MIB or v<3960 or t>62 or u>15 or physical_disk_numbers(path)&physical_disk_numbers(config['pack']):raise MemoryError('Yi34B admission')
@@ -364,8 +364,8 @@ def select_verified_compact13(profile,path,digest):
     try:
         config=read_config(source);v,t,u=gpu_sample();adapter=profile.adapter;total=TOTAL
         if adapter is not None:
-            if adapter[2]>TRAINED_ADAPTER_MIB:return profile
-            admit_compact_adapter(adapter[0],adapter[1]);adapter=(adapter[0],adapter[1],TRAINED_ADAPTER_MIB);total+=TRAINED_ADAPTER_MIB
+            if admit_compact_adapter(adapter[0],adapter[1])>TRAINED_ADAPTER_MIB*MIB:return profile
+            adapter=(adapter[0],adapter[1],TRAINED_ADAPTER_MIB);total+=TRAINED_ADAPTER_MIB
         ram_free=available_ram()//MIB
         reasons=[]
         if profile.ram_mib<total:reasons.append(f'automatic host cap {profile.ram_mib} < {total} MiB')

@@ -62,3 +62,25 @@ class Yi34BRouteTests(unittest.TestCase):
             with self.assertRaises(ValueError):admit_compact_adapter(d,h)
             row['A']['bytes']+=4;m['base_sha256']='0'*64;h=write(m)
             with self.assertRaises(ValueError):admit_compact_adapter(d,h)
+    def test_yi_launcher_generic_manifest_without_private_pin(self):
+        from .desktop_launcher import launch_command
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)/'model.gguf';p.write_bytes(b'fixture');digest='1'*64
+            with patch('inference_engine.standalone.validate_options'):
+                cmd=launch_command(p,TARGET_SHA,256,7232,2528,'fixture',port=0,desktop_private=True,pins=('2'*64,'3'*64),adapter=(d,digest,64),prefill_block=16,verified_stream_lookup=True,adaptive_stream_lookup=True,retain_generated_prefix=True,yi34b_config='fixture.json')
+            self.assertIn('--yi34b-config',cmd);self.assertEqual(cmd[cmd.index('--adapter-sha')+1],digest)
+            with patch('inference_engine.standalone.validate_options'):
+                with self.assertRaises(ValueError):launch_command(p,TARGET_SHA,256,7232,2528,'fixture',port=0,desktop_private=True,pins=('2'*64,'3'*64),adapter=(d,digest,63),prefill_block=16,verified_stream_lookup=True,adaptive_stream_lookup=True,retain_generated_prefix=True,yi34b_config='fixture.json')
+
+    def test_all_value_layers_maximum_and_group_conflict(self):
+        import json,hashlib
+        from .yi34b_route import admit_compact_adapter
+        from .q4_exact_hybrid import ExactQ4HybridGGUF
+        from .desktop_launcher import adapter_selection
+        row={'rank':4,'alpha':8.0,'A':{'bytes':114688,'sha256':'a'*64},'B':{'bytes':16384,'sha256':'b'*64}}
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)/'manifest.json';raw=json.dumps({'schema':1,'base_sha256':TARGET_SHA,'layout':'direct_gguf_rows','targets':{f'b{i}.v':row for i in range(60)}}).encode();p.write_bytes(raw);sha=hashlib.sha256(raw).hexdigest()
+            self.assertEqual(admit_compact_adapter(d,sha),7864320);self.assertEqual(adapter_selection(p,TARGET_SHA,8960)[2],12)
+            self.assertNotIn((1024,7168),ExactQ4HybridGGUF.cpu_shapes)
+            with patch.object(ExactQ4HybridGGUF,'cpu_shapes',{(1024,7168)}):
+                with self.assertRaises(ValueError):admit_compact_adapter(d,sha)

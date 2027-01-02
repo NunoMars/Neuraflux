@@ -43,3 +43,14 @@ class Compact13Tests(unittest.TestCase):
                 q=select_verified_compact13(replace(p,ram_mib=TOTAL),'E:/model',TARGET_SHA);self.assertIsNone(q.compact13_config)
             m['targets']={'b40.v':row};b=json.dumps(m).encode();f.write_bytes(b)
             with self.assertRaises(ValueError):admit_compact_adapter(d,hashlib.sha256(b).hexdigest())
+    def test_all_value_layers_maximum(self):
+        import json,hashlib
+        from .compact13_route import admit_compact_adapter,Tree13B
+        from .desktop_launcher import adapter_selection
+        row={'rank':4,'alpha':8.0,'A':{'bytes':81920,'sha256':'a'*64},'B':{'bytes':81920,'sha256':'b'*64}}
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)/'manifest.json';raw=json.dumps({'schema':1,'base_sha256':TARGET_SHA,'layout':'direct_gguf_rows','targets':{f'b{i}.v':row for i in range(40)}}).encode();p.write_bytes(raw);sha=hashlib.sha256(raw).hexdigest()
+            self.assertEqual(admit_compact_adapter(d,sha),6553600);self.assertEqual(adapter_selection(p,TARGET_SHA,8960)[2],11)
+            self.assertFalse(hasattr(Tree13B,'cpu_shapes'))
+            with patch.object(Tree13B,'cpu_shapes',{(5120,5120)},create=True):
+                with self.assertRaises(ValueError):admit_compact_adapter(d,sha)

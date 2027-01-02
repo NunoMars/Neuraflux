@@ -24,6 +24,9 @@ class Tree13B(TreeVerifierMixin,NativeCPUQ8GGUF,DualNvmeGGUF):pass
 class AdapterTree13B(CompactAdapterMixin,Tree13B):pass
 
 def admit_compact_adapter(root,digest):
+    # Native Q8 matvecs return corrected output before the overlay; they do not
+    # bypass the per-matrix mixin. Refuse any future grouped backend collision.
+    if (5120,5120) in getattr(Tree13B,"cpu_shapes",()):raise ValueError("compact adapter CPU group overlap")
     return admit_value_lora(root,digest,base_sha=TARGET_SHA,layers=40,input_width=5120,output_width=5120)
 
 class OpenLlamaDraft(DraftSidecar):

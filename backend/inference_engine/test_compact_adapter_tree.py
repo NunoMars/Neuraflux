@@ -34,3 +34,25 @@ class CompactAdapterTests(unittest.TestCase):
                 got=decode_compact_tree(tree,cur,prompt,12,fetch=fetch)
                 self.assertEqual(got['tokens'],ids);self.assertEqual(got['logits_sha256'],trace.hexdigest());self.assertGreater(tree.adapter_calls,0)
                 self.assertEqual(a.pos,tree.pos);np.testing.assert_array_equal(a.step(ids[-1]),tree.step(ids[-1]))
+    def test_adapter_verified_snapshot_never_reopens(self):
+        import io,json
+        from unittest.mock import patch
+        from .adapter_gguf import _verified_manifest,_verified_tensor
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)/'manifest.json';p.write_bytes(b'{"schema":1}');auth=p.read_bytes();sha=hashlib.sha256(auth).hexdigest()
+            with patch.object(Path,'open',side_effect=[io.BytesIO(auth),io.BytesIO(b'{"schema":2}')]) as opened:
+                self.assertEqual(_verified_manifest(p,sha),{'schema':1});self.assertEqual(opened.call_count,1)
+            q=Path(d)/'A.npy';a=np.asfortranarray(np.arange(12,dtype=np.float32).reshape(3,4));np.save(q,a,allow_pickle=False);raw=q.read_bytes();spec={'bytes':a.nbytes,'sha256':hashlib.sha256(raw).hexdigest()}
+            bad=io.BytesIO();np.save(bad,a+100,allow_pickle=False)
+            with patch.object(Path,'open',side_effect=[io.BytesIO(raw),io.BytesIO(bad.getvalue())]) as opened:
+                actual=_verified_tensor(q,a.shape,spec);self.assertEqual(opened.call_count,1)
+            np.testing.assert_array_equal(actual,a);self.assertFalse(actual.flags.writeable);self.assertTrue(actual.flags.f_contiguous)
+            q.write_bytes(bad.getvalue())
+            with self.assertRaises(ValueError):_verified_tensor(q,a.shape,spec)
+            q.write_bytes(raw+b'x');spec['sha256']=hashlib.sha256(raw+b'x').hexdigest()
+            with self.assertRaises(ValueError):_verified_tensor(q,a.shape,spec)
+            q.write_bytes(raw);spec['sha256']=hashlib.sha256(raw).hexdigest()
+            with patch('inference_engine.adapter_gguf.np.empty',side_effect=AssertionError('allocate before shape check')):
+                with self.assertRaises(ValueError):_verified_tensor(q,(2,6),spec)
+            p.write_bytes(b'{"schema":1,"schema":2}')
+            with self.assertRaises(ValueError):_verified_manifest(p,hashlib.sha256(p.read_bytes()).hexdigest())
