@@ -106,7 +106,8 @@ from .q8_batch_gguf import Q8BatchGGUF
 
 class NativeCPUQ8GGUF(Q8BatchGGUF):
     """Serial owner-thread hybrid: RAM Q8 on CPU, GPU and file tiers unchanged."""
-    def __init__(self,*args,native_cpu_runtime,**kwargs):
+    def __init__(self,*args,native_cpu_runtime,native_graph_cap=GRAPH_CAP,**kwargs):
+        if type(native_graph_cap) is not int or not 1<=native_graph_cap<=GRAPH_CAP:raise ValueError("native CPU graph cap")
         self.cpu_graphs={};self.cpu_batch_graphs={};self.cpu_lib=None
         self.cpu_matrix_calls=0;self.cpu_batch_row_ops=0
         # The raw Q8 activation path failed the matched-token gate.
@@ -118,7 +119,7 @@ class NativeCPUQ8GGUF(Q8BatchGGUF):
             for key,a in self.ram.items():
                 spec=self.manifest["tensors"][key];shape=tuple(spec["shape"])
                 if key=="embed" or len(shape)!=2 or spec["kind"]!="q8_0" or a.ctypes.data%32 or not a.flags.c_contiguous:continue
-                if len(self.cpu_graphs)>=GRAPH_CAP:raise MemoryError("native CPU graph reserve exceeded")
+                if len(self.cpu_graphs)>=native_graph_cap:raise MemoryError("native CPU graph reserve exceeded")
                 self.cpu_graphs[key]=GGMLBorrowedMatvec(a,shape,np.zeros(shape[1],np.float32),self.cpu_lib)
                 self.cpu_batch_graphs[key]=GGMLBorrowedMatvec(a,shape,np.zeros((8,shape[1]),np.float32),self.cpu_lib)
             if not self.cpu_graphs:raise RuntimeError("no aligned native CPU Q8 matrices admitted")

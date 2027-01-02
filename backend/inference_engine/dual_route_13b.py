@@ -151,14 +151,14 @@ class NativeDual13B(NativeCPUQ8GGUF,DualNvmeGGUF):
         except BaseException:self.close();raise
 
 
-def copy_verified_tails(source,destination,manifest,index,raw,*,reserve=15*2**30):
+def copy_verified_tails(source,destination,manifest,index,raw,*,reserve=15*2**30,selection=None,cap=3*2**30):
     """Write only into a new directory; publish index last, after exact verification.
 
     No source file or preexisting destination is modified. Partial outputs are
     deliberately not admitted (index absent); clean up only files created here.
     """
     from .dual_nvme_gguf import stripe_selection
-    records,payload=stripe_selection(manifest,index["tiers"],3*2**30)
+    records,payload=(selection or stripe_selection)(manifest,index["tiers"],cap)
     if payload!=index["payload"] or set(records)!=set(index["tensors"]):raise ValueError("mirror geometry mismatch")
     for key,r in records.items():
         expected=index["tensors"][key]

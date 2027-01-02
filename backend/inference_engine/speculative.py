@@ -130,7 +130,7 @@ def generate_greedy(engine,prompt,count,*,memory,proposer=history_draft,force_wi
         prefill_s=prefill,total_s=time.perf_counter()-begin)
 
 
-def decode_verified_stream(engine,current,prompt,count,*,stop_token=None,on_token=None,check=None,proposer=history_draft,adaptive_width=False,max_consecutive_misses=1):
+def decode_verified_stream(engine,current,prompt,count,*,stop_token=None,on_token=None,check=None,proposer=history_draft,adaptive_width=False,max_consecutive_misses=1,max_verification_width=None,retry_budget=0,retry_cooldown=2,initial_verification_width=4):
     """Greedy verification after prefill: expose the known anchor immediately.
     Never emit an unverified draft or retain KV beyond the accepted prefix.
     By default, one completely missed verification disables drafting. A bounded
@@ -139,16 +139,23 @@ def decode_verified_stream(engine,current,prompt,count,*,stop_token=None,on_toke
     if check is None:check=lambda:None
     ids=[];history=list(prompt);trace=hashlib.sha256()
     if type(max_consecutive_misses) is not int or not 1<=max_consecutive_misses<=3:raise ValueError("draft miss budget")
+    if type(retry_budget) is not int or not 0<=retry_budget<=2 or type(retry_cooldown) is not int or not 1<=retry_cooldown<=4:raise ValueError("bounded retry policy")
+    if max_verification_width is not None and (not adaptive_width or max_verification_width not in (4,8,16) or max_verification_width>getattr(engine,"single_prefill_rows",4)):raise ValueError("verification width exceeds engine reserve")
+    retry_at=None
     calls=verifications=extra=misses=0;allow_draft=True
     # Independent bounded ladder: only grow after a fully accepted round.
     maximum=8 if adaptive_width and getattr(engine,"single_prefill_rows",4)>=8 else 4
-    width=4;proposed_total=0;largest_width=1
+    if max_verification_width is not None:maximum=max_verification_width
+    if type(initial_verification_width) is not int or initial_verification_width not in (4,8,16) or initial_verification_width>maximum:raise ValueError("initial verification width exceeds engine reserve")
+    width=initial_verification_width;proposed_total=0;largest_width=1
     def emit(token,logits):
         trace.update(logits.tobytes());ids.append(token);history.append(token)
         if on_token is not None:on_token(tuple(ids))
     while len(ids)<count:
         check();anchor=int(current.argmax());emit(anchor,current)
         if anchor==stop_token or len(ids)==count:break
+        if retry_at is not None and len(ids)>=retry_at:
+            allow_draft=True;misses=0;width=4;retry_at=None
         cap=min(width-1,count-len(ids)-1)
         proposal,witness=proposer(history,cap) if allow_draft and cap else ([],0)
         if len(proposal)>cap or any(type(t) is not int or not 0<=t<engine.cfg.vocab for t in proposal):
@@ -174,6 +181,8 @@ def decode_verified_stream(engine,current,prompt,count,*,stop_token=None,on_toke
             if not matched:width=4
         elif matched==0:
             misses+=1;allow_draft=misses<max_consecutive_misses
+            if not allow_draft and retry_budget:
+                retry_budget-=1;retry_at=len(ids)+retry_cooldown;width=4
         else:misses=0
         if matched and adaptive_width:
             if matched==len(proposal) and 1+len(proposal)==width:width=min(maximum,2*width)

@@ -12,6 +12,21 @@ class PrepareDualTest(unittest.TestCase):
         raw=files('inference_engine').joinpath('dual_13b_index.json').read_bytes()
         self.assertEqual(hashlib.sha256(raw).hexdigest(),INDEX_SHA)
         idx=json.loads(raw);self.assertEqual(idx['source_sha256'],SHA);self.assertEqual(idx['payload'],2368880640);self.assertEqual(len(idx['tensors']),63)
+    def test_published_yi_metadata_only(self):
+        from .yi34b_route import TARGET_SHA,INDEX_SHA
+        raw=files('inference_engine').joinpath('yi34b_index.json').read_bytes()
+        self.assertEqual(hashlib.sha256(raw).hexdigest(),INDEX_SHA)
+        idx=json.loads(raw);self.assertEqual(idx['source_sha256'],TARGET_SHA);self.assertEqual(idx['payload'],5276565504);self.assertEqual(len(idx['tensors']),172)
+    def test_explicit_q4_selection(self):
+        with tempfile.TemporaryDirectory() as d:
+            base=Path(d);model=base/'model';record={'cut':4,'tail':5,'offset':0};data=b'helloworld';model.write_bytes(data)
+            manifest={'tensors':{'a':{'offset':0}}};index={'tiers':{'a':'disk'},'payload':ALIGN,'tensors':{'a':dict(record,sha256=hashlib.sha256(data[4:9]).hexdigest())}}
+            raw=json.dumps(index).encode();dst=base/'ok'
+            def choose(m,t,cap):
+                self.assertEqual(cap,6*2**30);return {'a':record},ALIGN
+            with patch('shutil.disk_usage',return_value=SimpleNamespace(free=100*ALIGN)):
+                self.assertEqual(copy_verified_tails(model,dst,manifest,index,raw,reserve=ALIGN,selection=choose,cap=6*2**30),ALIGN)
+                self.assertEqual((dst/'tails.bin').read_bytes(),data[4:9]+bytes(ALIGN-5))
 
     def test_creation_and_failure(self):
         with tempfile.TemporaryDirectory() as d:

@@ -42,15 +42,22 @@ def describe_header(h,context,expected_sha=None):
 
 
 class GGUFEngine(QuantEngine):
-    def __init__(self,path,*,expected_sha,context,ram_budget,gpu_budget=0,gpu=None,stream_gpu=False,direct=False,prefetch=False,reserve_prefetch=False,single_prefill_rows=4):
+    def __init__(self,path,*,expected_sha,context,ram_budget,gpu_budget=0,gpu=None,stream_gpu=False,direct=False,prefetch=False,reserve_prefetch=False,single_prefill_rows=4,elastic=False,elastic_slots=1):
         self._preopened=self._describe(path,expected_sha,context)
         self.direct_reader=None
         self.executor=None;self.future=None;self.queue=[];self.prefetch_wait_s=0.0
         if prefetch and not direct:raise ValueError("prefetch requires direct file tier")
+        self._elastic_plan=None
+        if elastic_slots not in (1,2) or (elastic_slots!=1 and not elastic):raise ValueError("elastic slot count")
+        if elastic:
+            if not (direct and prefetch and stream_gpu and gpu is not None):raise ValueError("elastic requires pinned direct GPU streaming")
+            from .elastic_stream_plan import choose_elastic_plan
+            self._elastic_plan=choose_elastic_plan(*self._preopened,ram_budget,gpu_budget,rows=single_prefill_rows,slots=elastic_slots)
         extra=0
         try:
             if direct:
                 max_encoded=max(r["bytes"] for r in self._preopened[1]["tensors"].values())
+                if self._elastic_plan is not None:max_encoded=self._elastic_plan.direct_bytes
                 extra=max_encoded+2*ALIGN
                 if reserve_prefetch or prefetch:extra+=max_encoded
                 self.direct_reader=DirectFile(path,max_encoded+ALIGN,allow_tail=True)

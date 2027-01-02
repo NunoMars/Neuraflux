@@ -251,6 +251,9 @@ class Engine:
         x, y = v[..., :n], v[..., n:]
         return np.concatenate((x*np.cos(a)-y*np.sin(a), x*np.sin(a)+y*np.cos(a)), axis=-1)
 
+    def project(self,keys,x):
+        return tuple(self.mv(key,x) for key in keys)
+
     def step(self, token):
         if self.closed or type(token) is not int or not 0 <= token < self.cfg.vocab:
             raise ValueError("invalid token or closed engine")
@@ -274,9 +277,10 @@ class Engine:
         for i in range(c.layers):
             prefix = f"b{i}."
             x = self.rms(v, self.weight(prefix+"attn_norm"))
-            q = self.rope(self.mv(prefix+"q", x).reshape(c.heads, c.head_dim), p)
-            k = self.rope(self.mv(prefix+"k", x).reshape(c.kv_heads, c.head_dim), p)
-            val = self.mv(prefix+"v", x).reshape(c.kv_heads, c.head_dim)
+            q0,k0,val0=self.project((prefix+"q",prefix+"k",prefix+"v"),x)
+            q = self.rope(q0.reshape(c.heads, c.head_dim), p)
+            k = self.rope(k0.reshape(c.kv_heads, c.head_dim), p)
+            val = val0.reshape(c.kv_heads, c.head_dim)
             self.kv[0,i,p] = k
             self.kv[1,i,p] = val
             # Explicit groups: no repeated copies of cached KV heads.
@@ -289,9 +293,9 @@ class Engine:
                 attended[h] = scores @ self.kv[1,i,:p+1,g]
             v += self.mv(prefix+"o", attended.reshape(-1))
             x = self.rms(v, self.weight(prefix+"ffn_norm"))
-            gate = self.mv(prefix+"gate", x)
+            gate,up=self.project((prefix+"gate",prefix+"up"),x)
             gate = gate / (1 + np.exp(-np.clip(gate, -80, 80)))
-            v += self.mv(prefix+"down", gate*self.mv(prefix+"up", x))
+            v += self.mv(prefix+"down", gate*up)
         logits = self.mv("head", self.rms(v, self.weight("norm")))
         if not np.all(np.isfinite(logits)):
             raise FloatingPointError("invalid logits")

@@ -51,7 +51,7 @@ class QuantCuda(Cuda):
         try:self.check(self.driver.cuModuleGetFunction(C.byref(self.qfn),self.module,b"nv_qmv"))
         except BaseException:self.close();raise
     def _compile(self):return super()._compile(KERNEL+QKERNEL)
-    def quant_matvec(self,ptr,shape,v,kind):
+    def quant_matvec(self,ptr,shape,v,kind,*,after_launch=None):
         rows,n=shape
         v=np.ascontiguousarray(v,dtype=np.float32)
         block=1 if kind=="f16" else BLOCKS[kind]
@@ -66,7 +66,9 @@ class QuantCuda(Cuda):
         p,xp,yp,nn,kk=U(ptr),U(x),U(y),I(n),I({"q4_0":4,"q8_0":8,"q6_k":6,"f16":16}[kind])
         args=(P*5)(*(C.cast(C.byref(a),P) for a in (p,xp,yp,nn,kk)))
         self.check(self.driver.cuLaunchKernel(self.qfn,rows,1,1,128,1,1,0,None,args,None))
-        self.check(self.driver.cuCtxSynchronize())
+        try:
+            if after_launch is not None:after_launch()
+        finally:self.check(self.driver.cuCtxSynchronize())
         self.check(self.driver.cuMemcpyDtoH_v2(out.ctypes.data,y,out.nbytes))
         self.d2h+=out.nbytes;self.calls+=1
         return out
